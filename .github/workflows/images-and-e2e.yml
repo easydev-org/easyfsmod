@@ -35,22 +35,22 @@ jobs:
         run: |
           set -eu
           apt-get update
-          apt-get install -y qemu-utils zstd parted e2fsprogs
+          # Linux 内核编译依赖（kernel.py 用 make menuconfig/olddefconfig + gcc 编 7.3.7）
+          apt-get install -y qemu-utils zstd parted e2fsprogs \
+            build-essential bc libelf-dev libssl-dev libncurses-dev bison flex cpio xz-utils
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
       - name: debian appliance
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: python3 images/build.py --appliance debian --work "$PWD/img-debian"
-      - name: 拉共享内核 microvm-bzImage
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
+      - name: Linux 内核（本仓库构建，不依赖 microvm）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-debian
         run: |
           set -eu
-          python3 - <<'PY'
-          import os, pathlib
-          from easyvm.oci import Registry
-          reg=Registry("ghcr.io","easydev-org/easyvm-microvm",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("microvm-bzImage", pathlib.Path("img-debian/microvm-bzImage")); print("kernel ok")
-          PY
+          # kernel.py 从 kernel.org 拉 7.3.7 源 + firecracker microvm config，编出 microvm-bzImage。
+          python3 easyfsmod/builder/kernel.py --work "$PWD/img-debian"
       - name: 推 debian 镜像
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
