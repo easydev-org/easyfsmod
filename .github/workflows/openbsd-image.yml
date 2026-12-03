@@ -33,22 +33,15 @@ jobs:
           python3 -m pip install --quiet -e .
       - name: 构建 OpenBSD appliance（autoinstall + agent）
         env:
-          GITHUB_TOKEN: "${{ github.token }}"
           EASYFSMOD_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
           EASYFSMOD_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
         run: |
           set -eu
-          # install.site 由 autoinstall 在 chroot 里执行；需要把 site 放进 sets 目录并由 install.conf
-          # 的 `Set name(s)` 选入。这里走简单路径：autoinstall 默认会执行 install.site（如果 sets
-          # 目录提供）。HTTP :80 需要 root：
-          sudo -E env "PATH=$PATH" "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
+          # autoinstall 的 HTTP server 绑 :80，需要 root：
+          sudo -E env "PATH=$PATH" \
+            "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
             "EASYFSMOD_OVMF_CODE=$EASYFSMOD_OVMF_CODE" "EASYFSMOD_OVMF_VARS=$EASYFSMOD_OVMF_VARS" \
-            EASYVM_WORK="$PWD/img-obsd" python3 -c "
-          import os, pathlib, sys
-          sys.path.insert(0, '.')
-          from easyfsmod.builder import openbsd
-          openbsd.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
-          "
+            python3 easyfsmod/builder/openbsd.py --work "$PWD/img-obsd"
       - name: 推 OpenBSD 盘
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
