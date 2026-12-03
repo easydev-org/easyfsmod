@@ -110,9 +110,9 @@ jobs:
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-bsd
-        # 以 root 跑：解包 FreeBSD sets 的文件 owner 要是 root（makefs 保留 owner，FreeBSD init 要求
-        # /etc/login.conf 等归 root，否则 init 拒绝起 rc.local/agent）。build.py 里也 chown 0:0。
-        run: sudo python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
+        # 非 sudo 跑（需要 easyvm 环境）；build_appliance 内部用 `sudo chown -R 0:0 tree` 让
+        # makefs 保留 root owner（FreeBSD init 要求 /etc/login.conf 归 root，否则拒不 agent）。
+        run: python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
       - name: 推 freebsd 镜像
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
