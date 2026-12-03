@@ -259,7 +259,12 @@ class Editor:
         if self._resolved_device:
             return self._resolved_device
         if self._partition is None:
-            self._resolved_device = self._device
+            # NetBSD FFS lives on disklabel partition 'a' (we disklabel + newfs the raw 'a' in
+            # appliance.mkfs_command), so the mountable device is /dev/ld1a, not the whole disk.
+            if self._appliance_name == "netbsd" and self.fs in ("ffs", "ffs2"):
+                self._resolved_device = self._device + "a"
+            else:
+                self._resolved_device = self._device
             return self._resolved_device
         devs = self._partition_devices()
         if isinstance(self._partition, int):

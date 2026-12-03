@@ -57,7 +57,12 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         return "newfs -U%s %s%s" % (lab, device, x)
     if fs in ("ffs", "ffs2"):
         # NetBSD newfs: FFSv2 is the amd64 default; no `-U`. `-L` sets the volume label.
-        return "newfs%s %s%s" % (lab, device, x)
+        # BUT newfs REFUSES a bare disk: "partition type is not `4.2BSD'". NetBSD needs a disklabel
+        # with a 4.2BSD partition first. `disklabel -rw <whole raw disk> auto` writes the default
+        # label (partition 'a' = whole disk, type 4.2BSD); then newfs partition 'a' (rld1a).
+        raw = device.replace("/dev/ld", "/dev/rld")   # /dev/ld1 -> /dev/rld1 (raw, whole disk)
+        return ("disklabel -rw %s auto 2>/dev/null || true; "
+                "newfs%s %sa%s" % (raw, lab, raw, x))
     if fs == "zfs":
         # ZFS IS A POOL over the device, not a filesystem laid on it. The caller then uses `zfs`
         # datasets under the pool; `Editor.mount()` is not meaningful for a bare pool, so a ZFS edit
