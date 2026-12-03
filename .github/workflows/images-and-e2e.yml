@@ -81,11 +81,11 @@ jobs:
     # 内核是单文件 artifact（路径无关），build-freebsd（容器）只 pull，不重编。
     steps:
       - uses: actions/checkout@v4
-      - name: 依赖（容器内 root，无 sudo）
+      - name: 依赖（裸 runner，需 sudo）
         run: |
           set -eu
-          apt-get update
-          apt-get install -y qemu-utils zstd parted e2fsprogs \
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils zstd parted e2fsprogs \
             bmake build-essential libarchive-dev libbz2-dev liblzma-dev libssl-dev \
             libncurses-dev bc libelf-dev
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
