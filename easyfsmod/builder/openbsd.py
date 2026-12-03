@@ -163,7 +163,7 @@ def _serial_pty(work: pathlib.Path, which: str) -> tuple[str, pathlib.Path]:
         sock.unlink()
     except FileNotFoundError:
         pass
-    return "socket,id=ser-%s,path=%s,server=on,wait=off" % (which, sock), sock
+    return "unix:%s,server=on,wait=off" % sock, sock
 
 
 class SerialClient:
