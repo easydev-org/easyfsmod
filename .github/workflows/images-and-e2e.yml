@@ -56,12 +56,14 @@ jobs:
         run: |
           set -eu
           python3 - <<'PY'
-          import os, pathlib
+          import os, pathlib, asyncio
           from easyvm.oci import Registry
+          from easyvm.assets import push_many
           w=pathlib.Path("img-debian")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          reg.push([("easyfsmod-debian-disk", w/"easyfsmod-debian.raw.zst"),
-                    ("easyfsmod-debian-kernel", w/"microvm-bzImage")]); print("pushed debian")
+          asyncio.run(push_many(reg, [("easyfsmod-debian-disk", w/"easyfsmod-debian.raw.zst"),
+                                      ("easyfsmod-debian-kernel", w/"microvm-bzImage")]))
+          print("pushed debian")
           PY
 
   build-freebsd:
@@ -101,12 +103,14 @@ jobs:
         run: |
           set -eu
           python3 - <<'PY'
-          import os, pathlib
+          import os, pathlib, asyncio
           from easyvm.oci import Registry
+          from easyvm.assets import push_many
           w=pathlib.Path("img-bsd")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          reg.push([("easyfsmod-freebsd-disk", w/"easyfsmod-freebsd.raw.zst"),
-                    ("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")]); print("pushed freebsd")
+          asyncio.run(push_many(reg, [("easyfsmod-freebsd-disk", w/"easyfsmod-freebsd.raw.zst"),
+                                      ("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")]))
+          print("pushed freebsd")
           PY
 
   e2e:
