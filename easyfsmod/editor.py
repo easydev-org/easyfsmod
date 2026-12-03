@@ -65,6 +65,7 @@ class Editor:
         self.app: Appliance | None = None
         self.agent = None
         self._mounted = False
+        self._in_context = False
 
     # ------------------------------------------------------------------ open / start
 
@@ -76,6 +77,12 @@ class Editor:
         self.target_fmt = format
         if not self.target.exists():
             raise SystemExit("easyfsmod: no source disk at %s" % self.target)
+        # 若已经在 `with Editor(...)` 里（__enter__ 已跑，但那时 target 还没设所以没 boot），
+        # 这里补 boot。这样两种写法都能用：
+        #   with Editor(...) as ed: ed.open(d).mount()      # open 时 boot
+        #   ed = Editor(...).open(d); with ed: ...           # open 后 with 时 boot
+        if self._in_context and self.app is None:
+            self.start()
         return self
 
     def start(self) -> "Editor":
@@ -204,7 +211,10 @@ class Editor:
     # ------------------------------------------------------------------ context manager
 
     def __enter__(self) -> "Editor":
-        return self.start()
+        self._in_context = True
+        if self.target is not None:
+            self.start()
+        return self
 
     def __exit__(self, *exc) -> None:
         if self.app is not None:
