@@ -615,8 +615,11 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
                          % work)
     raw = work / "freebsd.raw"
-    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
-         str(raw), str(root)], step="makefs (UFS2)")
+    # makefs 用 sudo 跑：tree 已 chown 0:0，非 root 读不了 root 的 0700 目录（var/db/ipf 等）。
+    subprocess.run(["sudo", makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES,
+                    "-o", "version=2", str(raw), str(root)], check=True)
+    # raw 由 sudo 建（owner root），后续 sparse_ufs_disk/zstd 以调用者身份写——chown 回来。
+    subprocess.run(["sudo", "chown", "%d:%d" % (os.getuid(), os.getgid()), str(raw)], check=True)
     _check_ufs2_superblock(raw)
     seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
     say("compressing %s -> .zst" % raw.name)
