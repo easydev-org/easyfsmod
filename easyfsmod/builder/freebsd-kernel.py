@@ -231,6 +231,14 @@ def main() -> int:
             "the toolchain to have been fetched by the step before it - see "
             ".github/freebsd-toolchain.py. There is no fallback on purpose: a fallback here would "
             "turn a missing artifact into a silent thirty-minute build." % obj)    # --- 3. phase 2: the FIRECRACKER kernel ---------------------------------------------
+    # = 用 toolchain 的 legacy/bin（config/clang/lld），否则 buildkernel 报 "config: not found" ====
+    # MEASURED: 容器里 buildkernel 报 `sh: config: not found` + `SYSTEM_COMPILER: libclang will be
+    # built`——它没找到 kernel-toolchain 的产物。FreeBSD 的 buildkernel 从 PATH 里的 `config` 与
+    # `WORLDTMP` 找工具。把 toolchain 解包出来的 `**/legacy/bin` 加进 PATH。
+    legacy = sorted(obj.glob("**/legacy/bin"))
+    if legacy:
+        env["PATH"] = str(legacy[-1]) + ":" + env.get("PATH", os.environ.get("PATH", ""))
+        say("PATH += %s" % legacy[-1])
     say("phase 2/2: buildkernel KERNCONF=%s" % KERNEL_CONF)
     run(["bmake", "-j%d" % jobs, "buildkernel", "KERNCONF=" + KERNEL_CONF], cwd=srcdir,
         step="bmake buildkernel", env=env)
