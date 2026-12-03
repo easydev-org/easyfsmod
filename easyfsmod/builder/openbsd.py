@@ -75,7 +75,7 @@ def _install_conf(server: str, hostname: str, root_pw: str) -> str:
     """autoinstall(8) response file. install79.img is a bootable DISK (sd0); the blank target to
     install onto is sd1. Sets are on the install image itself (disk sd0, partition a)."""
     return """System hostname = {host}
-Password for root = {pw}
+Password for root account = {pw}
 Change the default console to com0 = yes
 Setup a user = no
 Which disk is the root disk = sd1
