@@ -411,12 +411,25 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         # com0). Wait for it, then log in. (Empirically OVMF boots the EFI partition by itself here - a
         # prior run reached `login:` with no Shell intervention, and the Shell-typing path only raced
         # the boot and dumped commands onto the login line.)
-        _wait_serial(text_so_far, ["login:"], 600)
-        time.sleep(1)
-        ser.write("root"); ser.enter()
-        _wait_serial(text_so_far, ["Password:"], 120)
-        ser.write(root_pw_for()); ser.enter()
-        time.sleep(3)
+        # Log in as root. Retry a couple of times: the serial line can race the prompt, and the
+        # installer-set password is plaintext `EASYVM_PASSWORD`.
+        logged_in = False
+        for attempt in range(3):
+            _wait_serial(text_so_far, ["login:"], 600)
+            time.sleep(1)
+            ser.write("root"); ser.enter()
+            _wait_serial(text_so_far, ["Password:"], 60)
+            time.sleep(0.5)
+            ser.write(root_pw_for()); ser.enter()
+            # a shell prompt ("# " or hostname '#' ) means success; "Login incorrect" means retry
+            time.sleep(3)
+            tail = text_so_far()[-400:]
+            if "Login incorrect" not in tail:
+                logged_in = True
+                break
+            say("PHASE2: login attempt %d failed, retrying" % (attempt + 1))
+        if not logged_in:
+            raise SystemExit("openbsd: could not log in over serial\n%s" % text_so_far()[-3000:])
         cmds = [
             "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
             "chmod 0755 {a}".format(a=AGENT_INSTALL),
