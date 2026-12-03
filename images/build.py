@@ -54,16 +54,11 @@ def main() -> int:
         say("debian 完成：%s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
     else:
         say("构建 freebsd appliance（sets + toolchain makefs + 注入 agent）")
-        # freebsd.main 走 sets → configure → inject_freebsd → makefs → sparse → freebsd.raw.zst。
-        # 它需要 FreeBSD toolchain 的 makefs（CI 里先跑 freebsd-toolchain.py --work）。
-        rc = freebsd.main()
-        if rc != 0:
-            raise SystemExit("freebsd 构建失败 (%d)" % rc)
-        # freebsd.main 产出 freebsd.raw.zst；改名成 easyfsmod-freebsd.raw.zst。
-        src = work / "freebsd.raw.zst"
+        # 纯离线：sets → configure → 注入 agent → makefs → 稀疏 128G。不启动 guest、不用 qga。
+        packed = freebsd.build_appliance(work)
         dst = work / "easyfsmod-freebsd.raw.zst"
-        if src.exists() and src != dst:
-            src.rename(dst)
+        if packed.exists() and packed != dst:
+            packed.rename(dst)
         say("freebsd 完成：%s" % dst.name)
     return 0
 

@@ -574,5 +574,52 @@ def main() -> int:
     return 0
 
 
+def build_appliance(work: pathlib.Path) -> pathlib.Path:
+    """构建 easyfsmod 的 freebsd appliance 盘：sets → configure → 注入 agent → makefs → 稀疏 128G。
+
+    = 不启动 guest ======================================================================
+    freebsd.main() 会 boot 一次 guest 去跑 pwd_mkdb/ssh-keygen/growfs——那是给“完整可登录 guest”
+    用的。appliance 只需要能起、agent 能跑；而且 main 的 boot 还用我们已弃用的 qga。这里只做
+    makefs + 稀疏化，纯离线，产出 easyfsmod-freebsd.raw.zst。
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    root = work / "root"
+    root.mkdir(parents=True, exist_ok=True)
+
+    if not (root / "sbin/init").exists():
+        for name, _mb in SETS:
+            tar = fetch("%s/amd64/amd64/%s/%s" % (MIRROR, VERSION, name), work / name)
+            say("unpacking %s" % name)
+            r = subprocess.run(["tar", "xJf", str(tar), "-C", str(root)],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise SystemExit("untar %s: %s" % (name, r.stderr[-400:]))
+    else:
+        say("root tree already unpacked")
+
+    configure(root, hostname=os.environ.get("EASYVM_HOSTNAME", "easyfsmod-freebsd"),
+              user=os.environ.get("EASYVM_USER", "vmuser"),
+              password=os.environ.get("EASYVM_PASSWORD", "vmpass"))
+    from .agent_inject import inject_freebsd
+    inject_freebsd(root, work)
+
+    makefs = _freebsd_makefs(work)
+    if makefs is None:
+        raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
+                         % work)
+    raw = work / "freebsd.raw"
+    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2)")
+    _check_ufs2_superblock(raw)
+    seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
+    say("compressing %s -> .zst" % raw.name)
+    packed = raw.with_name(raw.name + ".zst")
+    run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(raw)], step="zstd")
+    raw.unlink(missing_ok=True)
+    say("done: %s (%d MiB on the wire)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
 if __name__ == "__main__":
     sys.exit(main())
