@@ -221,11 +221,19 @@ class Editor:
         return sorted(set(names), key=lambda s: (len(s), s))
 
     def _partition_diagnostics(self) -> str:
-        st, out = self.run("echo '--- /proc/partitions ---'; cat /proc/partitions; "
-                           "echo '--- ls /dev/%s* ---'; ls -l /dev/%s* 2>&1; "
-                           "echo '--- ls /dev/mapper ---'; ls -l /dev/mapper 2>&1"
-                           % (self._device.lstrip('/dev/'), self._device.lstrip('/dev/')))
-        return out[-1500:]
+        disk = self._device.lstrip('/dev/')
+        st, out = self.run(
+            "echo '--- /proc/partitions ---'; cat /proc/partitions; "
+            "echo '--- awk match ---'; awk '$4 ~ /^%s[0-9]+$/ {print $1, $2, $4}' /proc/partitions; "
+            "echo '--- test mknod ---'; "
+            "maj=$(awk '$4==\"%s2\"{print $1}' /proc/partitions); "
+            "min=$(awk '$4==\"%s2\"{print $2}' /proc/partitions); "
+            "echo \"vdb2 -> $maj:$min\"; "
+            "echo try > /tmp/_w 2>&1 || echo '/tmp not writable'; "
+            "mknod /tmp/_testnode b ${maj:-0} ${min:-0} 2>&1 && echo 'mknod /tmp ok' && rm -f /tmp/_testnode; "
+            "mknod /dev/%s2 b ${maj:-0} ${min:-0} 2>&1 && echo 'mknod /dev ok'"
+            % (disk, disk, disk, disk))
+        return out[-2000:]
 
     def _blkid_type(self, dev: str) -> str | None:
         st, out = self.run("blkid -o value -s TYPE %s 2>/dev/null" % dev)
