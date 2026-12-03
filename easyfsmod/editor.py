@@ -197,8 +197,13 @@ class Editor:
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        # 关键：appliance 里没有 udev/mdev 自动建分区设备节点——/proc/partitions 里 vdb1/vdb2 明明在，
-        # 但 /dev/vdb1 不存在（MEASURED）。所以先按 /proc/partitions 的 major:minor 手动 mknod 出来。
+        # 关键：appliance 里既没有 udev/mdev 自动建分区节点，内核对这块 attach 的整盘也可能完全没扫
+        # 分区表（MEASURED：新启动后 /proc/partitions 里只有 vdb，没有 vdb1/vdb2）。所以：
+        #   1) blockdev --rereadpt / partprobe 让内核重读分区表（之后 /proc/partitions 才会出现分区）；
+        #   2) 按 /proc/partitions 里该盘的 major:minor 手动 mknod 出 /dev/vdbN（没有 udev）。
+        self.run(
+            "blockdev --rereadpt %s 2>/dev/null; partprobe %s 2>/dev/null; "
+            "partx -u %s 2>/dev/null; true" % (base, base, base))
         self.run(
             "awk -v d=%s '$4 ~ (\"^\" d \"[0-9]+$\") {print $1, $2, $4}' /proc/partitions | "
             "while read maj min name; do "
