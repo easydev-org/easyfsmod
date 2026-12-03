@@ -604,22 +604,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
 
-    # makefs 保留源文件 owner。FreeBSD init 要求 /etc/login.conf 等归 root，否则 `_secure_path:
-    # /etc/login.conf is not owned by root` + `login_getclass: unknown class 'daemon'`，init 拒绝起
-    # rc.local/agent。CI 非 root 解包时 owner 是 runner uid，所以 makefs 前强制 chown 0:0（本次以
-    # root 运行；非 root 会失败，调用方需 sudo）。
-    # 用 sudo chown（CI runner 有免密 sudo；非 root 的 python 也有 easyvm 环境）。
-    subprocess.run(["sudo", "chown", "-R", "0:0", str(root)], check=True)
     makefs = _freebsd_makefs(work)
     if makefs is None:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
                          % work)
     raw = work / "freebsd.raw"
-    # makefs 用 sudo 跑：tree 已 chown 0:0，非 root 读不了 root 的 0700 目录（var/db/ipf 等）。
-    subprocess.run(["sudo", makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES,
-                    "-o", "version=2", str(raw), str(root)], check=True)
-    # raw 由 sudo 建（owner root），后续 sparse_ufs_disk/zstd 以调用者身份写——chown 回来。
-    subprocess.run(["sudo", "chown", "%d:%d" % (os.getuid(), os.getgid()), str(raw)], check=True)
+    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2)")
     _check_ufs2_superblock(raw)
     seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
     say("compressing %s -> .zst" % raw.name)
