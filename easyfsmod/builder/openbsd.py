@@ -322,6 +322,14 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
             pass
         ser.write("A"); ser.enter()
         say("PHASE1: sent A + Enter over serial")
+        # autoinstall then asks "Response file location? [http://10.0.2.2/install.conf]" (it defaults
+        # to the DHCP next-server). Accept that default with Enter so it fetches install.conf.
+        try:
+            _wait_serial(text_so_far, ["Response file location", "install.conf"], 60)
+            ser.enter()
+            say("PHASE1: accepted default response-file URL with Enter")
+        except Exception:  # noqa: BLE001
+            pass
         deadline = time.time() + 2400
         while time.time() < deadline:
             if proc.poll() is not None:
