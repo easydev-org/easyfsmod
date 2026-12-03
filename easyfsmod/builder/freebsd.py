@@ -97,8 +97,11 @@ SETS = [
 # One fewer `-f` than the note above suggests, but the same class of failure: at 4g the allocator's
 # arithmetic goes negative. The teardown of the 4g case was already in this file's history; this is
 # the size that does not reach it.
-MAKEFS_SIZE = "8g"   # small: makefs writes zeros in full; the 128 GiB disk is padded sparse
-DISK_GIB = 128
+MAKEFS_SIZE = "8g"   # small: makefs writes zeros in full; holes are dug back out (sparse) after
+DISK_GIB = 128       # 已弃用（旧 boot 路径）；appliance 系统盘用 APPLIANCE_GIB
+# appliance 是“起 agent 的小系统盘”，不是目标盘——debian appliance 也是 8GiB。FreeBSD 同样 8GiB，
+# 且用 sparse_ufs_disk 挖洞成稀疏（makefs 的 -s 8g 会写满零，fallocate --dig-holes 回洞）。
+APPLIANCE_GIB = 8
 MAKEFS_INODES = "80000"
 
 
@@ -615,7 +618,8 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
          str(raw), str(root)], step="makefs (UFS2)")
     _check_ufs2_superblock(raw)
-    seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
+    # appliance 系统盘 8GiB，挖洞成稀疏（不是目标盘的 128GiB）。
+    seedboot.sparse_ufs_disk(raw, final_gib=APPLIANCE_GIB)
     say("compressing %s -> .zst" % raw.name)
     packed = raw.with_name(raw.name + ".zst")
     run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(raw)], step="zstd")

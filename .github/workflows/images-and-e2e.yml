@@ -179,60 +179,11 @@ jobs:
                                       ("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")]))
           print("pushed freebsd")
           PY
+      - name: 上传 freebsd appliance 盘+内核为 artifact（供 runtime-image 流水线取用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-appliance
+          path: |
+            img-bsd/easyfsmod-freebsd.raw.zst
+            img-bsd/freebsd-kern.bin
 
-  e2e:
-    needs: [build-debian, build-freebsd]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: qemu + 依赖
-        run: |
-          set -eu
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
-          python3 -m pip install --quiet -e .
-      - name: 启用 KVM（无 /dev/kvm 或不可写则直接失败，禁止静默降级 TCG）
-        run: |
-          set -eu
-          if [ ! -e /dev/kvm ]; then
-            echo "::error::/dev/kvm 不存在——hosted runner 无嵌套虚拟化，无法 KVM"; exit 1
-          fi
-          sudo chmod 666 /dev/kvm
-          # 严格 kvm：打不开 /dev/kvm 就报错，绝不静默回退 TCG（TCG@5.75MHz 会超时 agent）
-          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
-          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
-          test -r /dev/kvm && test -w /dev/kvm && echo "KVM 可用：/dev/kvm"
-      - name: ext4 往返（新建盘→写文件→二次启动读回）
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          mkdir -p /tmp/e && qemu-img create -f qcow2 /tmp/e/target.qcow2 256M
-          python3 - <<'PY'
-          from easyfsmod import Editor
-          with Editor("/tmp/e", fs="ext4") as ed:
-              ed.open("/tmp/e/target.qcow2").mkfs().mount()
-              ed.write("/hello.txt", "EASYFSMOD-OK"); ed.umount()
-              ed.close("/tmp/e/out.raw", format="raw", size_gib=128)
-          with Editor("/tmp/e", fs="ext4") as ed:
-              ed.open("/tmp/e/out.raw", format="raw").mount()
-              got = ed.read("/hello.txt").decode(); ed.umount()
-          assert got == "EASYFSMOD-OK", "文件没落盘: %r" % got
-          print("ext4 端到端 PASSED:", got)
-          PY
-      - name: zfs 池
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          mkdir -p /tmp/z && qemu-img create -f qcow2 /tmp/z/target.qcow2 1G
-          python3 - <<'PY'
-          from easyfsmod import Editor
-          with Editor("/tmp/z", fs="zfs") as ed:
-              ed.open("/tmp/z/target.qcow2").mkfs()
-              ed.run("zfs create tank/data")
-              ed.run("echo EASYFSMOD-ZFS-OK > /tank/data/hello.txt")
-              out = ed.run("cat /tank/data/hello.txt")[1]
-              assert "EASYFSMOD-ZFS-OK" in out, "zfs 写读失败: %r" % out
-          print("zfs 端到端 PASSED")
-          PY

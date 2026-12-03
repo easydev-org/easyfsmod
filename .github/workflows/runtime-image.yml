@@ -1,11 +1,12 @@
 name: runtime-image
 
-# 构建 easyfsmod 运行时镜像（方案 2：内置 qemu + debian appliance 盘 + 内核，离线开箱即用），
-# 推 ghcr.io/easydev-org/easyfsmod:debian。
+# 构建 easyfsmod 运行时镜像（方案 2：内置 qemu + debian/freebsd appliance 盘 + 内核，离线开箱即用），
+# 推 ghcr.io/easydev-org/easyfsmod:debian / :latest。
 #
 # 盘的来源：不是这里独立去 ghcr 下，而是流水线喂——本 workflow 由 images-and-e2e 成功后触发
-# (workflow_run)，下载那次构建上传的 `debian-appliance` artifact（盘 .raw.zst + 内核），解压后
-# 作为 build context 的 appliance/debian/ 放进镜像。这样盘来自构建产物本身，不重复下载已发布包。
+# (workflow_run)，下载那次构建上传的 `debian-appliance` / `freebsd-appliance` artifact（盘 .raw.zst +
+# 内核），解压后作为 build context 的 appliance/{debian,freebsd}/ 放进镜像。这样盘来自构建产物本身，
+# 不重复下载已发布包。（workflow_dispatch 时退化为从 ghcr 拉已发布盘。）
 
 on:
   workflow_run:
@@ -20,62 +21,70 @@ permissions:
   actions: read
 
 jobs:
-  debian-image:
+  image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # 只在被触发的 run 成功时构建（workflow_dispatch 也允许）。
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - uses: actions/checkout@v4
-      - name: 下载 debian appliance artifact（来自 images-and-e2e 的构建产物）
+
+      - name: 下载 debian + freebsd appliance artifact（来自 images-and-e2e 的构建产物）
         if: ${{ github.event_name == 'workflow_run' }}
         uses: actions/download-artifact@v4
         with:
-          name: debian-appliance
-          path: appliance/debian
+          pattern: "*-appliance"
+          path: appliance
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+
       - name: 手动触发时从 ghcr 拉盘（无构建产物可用）
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          mkdir -p appliance/debian
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 - <<'PY'
-          import os, pathlib, subprocess
+          import os, pathlib
           from easyvm.oci import Registry
-          d=pathlib.Path("appliance/debian")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          got=pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian.raw.zst"))
-          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          target=d/"easyfsmod-debian.raw"
-          with open(got,"rb") as f: magic=f.read(4)
-          if magic==b"\x28\xb5\x2f\xfd":
-            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
-            got.unlink(missing_ok=True)
-          elif got!=target: got.rename(target)
+          # debian: easyfsmod-debian-disk + easyfsmod-debian-kernel（vmlinuz）
+          # freebsd: easyfsmod-freebsd-disk + easyfsmod-freebsd-kernel（kernel）
+          for appl, disk_tag, kern_tag, kern_name in [
+              ("debian",  "easyfsmod-debian-disk",  "easyfsmod-debian-kernel",  "vmlinuz"),
+              ("freebsd", "easyfsmod-freebsd-disk", "easyfsmod-freebsd-kernel", "kernel"),
+          ]:
+              d=pathlib.Path("appliance")/appl; d.mkdir(parents=True, exist_ok=True)
+              reg.pull(disk_tag, d/("easyfsmod-%s.raw.zst" % appl))
+              reg.pull(kern_tag, d/kern_name)
           PY
-      - name: 解压盘成 easyfsmod-debian.raw（build context 里确定的文件名）
-        if: ${{ github.event_name == 'workflow_run' }}
+
+      - name: 归整 build context：解压盘成 8GiB 稀疏 raw，内核统一文件名
         run: |
           set -eu
-          ls -la appliance/debian
           python3 - <<'PY'
           import pathlib, subprocess
-          d = pathlib.Path("appliance/debian")
-          zst = d / "easyfsmod-debian.raw.zst"
-          target = d / "easyfsmod-debian.raw"
-          if zst.exists():
-              subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
-              zst.unlink()
-          # 内核：artifact 里叫 microvm-bzImage，镜像里统一 vmlinuz
-          kern = d / "microvm-bzImage"
-          if kern.exists():
-              kern.rename(d / "vmlinuz")
-          assert target.exists() and (d/"vmlinuz").exists(), sorted(p.name for p in d.iterdir())
-          print("appliance 就绪:", sorted(p.name for p in d.iterdir()))
+          for appl, kern_src in [("debian","microvm-bzImage"), ("freebsd","freebsd-kern.bin")]:
+              d = pathlib.Path("appliance") / appl
+              if not d.is_dir():
+                  raise SystemExit("缺 appliance/%s（artifact 或 ghcr 拉取失败）: %s"
+                                   % (appl, sorted(p.name for p in pathlib.Path('.').iterdir())))
+              zst = d / ("easyfsmod-%s.raw.zst" % appl)
+              target = d / ("easyfsmod-%s.raw" % appl)
+              if zst.exists():
+                  # --sparse 保留 8GiB 稀疏（docker COPY 层像 debian 一样压到几百 MiB）
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              # 内核：artifact/ghcr 名字各不同，镜像里统一 vmlinuz(debian)/kernel(freebsd)
+              kern_name = "vmlinuz" if appl == "debian" else "kernel"
+              if not (d / kern_name).exists():
+                  for cand in (kern_src, "kernel", "vmlinuz", "freebsd-kern.bin", "microvm-bzImage"):
+                      if (d / cand).exists():
+                          (d / cand).rename(d / kern_name); break
+              assert target.exists() and (d/kern_name).exists(), sorted(p.name for p in d.iterdir())
+              print(appl, "就绪:", sorted(p.name for p in d.iterdir()))
           PY
+
       - name: docker build + push
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -86,4 +95,4 @@ jobs:
           docker build -t "$IMG:debian" -t "$IMG:latest" .
           docker push "$IMG:debian"
           docker push "$IMG:latest"
-          echo "pushed $IMG:debian"
+          echo "pushed $IMG:debian + :latest"

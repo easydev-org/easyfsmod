@@ -32,6 +32,10 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps . \
 # CI 会把 easyfsmod-debian.raw + vmlinuz 预下载到 build context 的 appliance/debian/。
 COPY appliance/debian/ /opt/easyfsmod/debian/
 
+# 预置 freebsd appliance（8GiB 稀疏 UFS2 + 内核）。和 debian 一样直接 COPY——8GiB 稀疏盘在 docker
+# 层里像 debian 的 8GiB ext4 一样被 gzip 压到几百 MiB（零块压没了，不会实体化成 8GiB）。
+COPY appliance/freebsd/ /opt/easyfsmod/freebsd/
+
 WORKDIR /work
 ENTRYPOINT ["easyfsmod"]
 CMD ["--help"]
