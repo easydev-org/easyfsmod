@@ -8,9 +8,7 @@ name: images-and-e2e
 # 2. e2e：拉回镜像，用 easyfsmod 真起 appliance 改盘（ext4 往返、zfs 池），在 KVM runner 上验证。
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
+  # 仅手动触发（避免每次 push 都跑一堆，抢 runner）。
   workflow_dispatch:
 
 permissions:

@@ -6,10 +6,8 @@ name: e2e-linux
 # 在 KVM runner 上真起 appliance（qemu user-net + easyvm-agent HTTP）。
 
 on:
+  # 仅手动触发。
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["easyfsmod/**", "images/**", ".github/workflows/e2e-linux.yml"]
 
 permissions:
   contents: read
