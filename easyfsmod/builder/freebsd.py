@@ -607,6 +607,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
 
+    # FreeBSD sets 记录 owner=root；裸 runner 非 root 解包会落成 runner uid，FreeBSD init 要求
+    # /etc/login.conf 等归 root（否则 `_secure_path: not owned by root` 拒绝起 agent）。makefs 保留
+    # owner，所以 makefs 前 sudo chown 整个 tree 为 0:0。
+    subprocess.run(["sudo", "chown", "-R", "0:0", str(root)], check=True)
     makefs = _freebsd_makefs(work)
     if makefs is None:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
