@@ -197,19 +197,20 @@ class Editor:
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        # 关键：appliance 里既没有 udev/mdev 自动建分区节点，内核对这块 attach 的整盘也可能完全没扫
-        # 分区表（MEASURED：新启动后 /proc/partitions 里只有 vdb，没有 vdb1/vdb2）。所以：
-        #   1) blockdev --rereadpt / partprobe 让内核重读分区表（之后 /proc/partitions 才会出现分区）；
-        #   2) 按 /proc/partitions 里该盘的 major:minor 手动 mknod 出 /dev/vdbN（没有 udev）。
+        # 关键：appliance 里既没有 udev/mdev 自动建分区节点，内核对这块 attach 的整盘也可能没扫分区表。
+        # 两步都做，且用 grep 精确匹配盘名（awk 的 ERE 在某些 busybox 上不靠谱）：
+        #   1) blockdev --rereadpt / partprobe 让内核重读分区表；
+        #   2) 读 /proc/partitions 里 "^<disk>[0-9]+$" 的 major minor name，缺 /dev/name 就 mknod。
         self.run(
             "blockdev --rereadpt %s 2>/dev/null; partprobe %s 2>/dev/null; "
             "partx -u %s 2>/dev/null; true" % (base, base, base))
         self.run(
-            "awk -v d=%s '$4 ~ (\"^\" d \"[0-9]+$\") {print $1, $2, $4}' /proc/partitions | "
-            "while read maj min name; do "
-            "  [ -e /dev/$name ] || mknod /dev/$name b $maj $min; "
+            "for name in $(awk '$4 ~ /^%s[0-9]+$/ {print $4}' /proc/partitions); do "
+            "  maj=$(awk -v n=\"$name\" '$4==n{print $1}' /proc/partitions); "
+            "  min=$(awk -v n=\"$name\" '$4==n{print $2}' /proc/partitions); "
+            "  [ -e /dev/$name ] || mknod /dev/$name b $maj $min 2>/dev/null; "
             "done; true" % disk)
-        # 只返回真实存在的分区（mknod 后应已在）。
+        # 只返回真实存在的分区。
         st, out = self.run(
             "for d in /dev/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done" % disk)
         names = [t.strip() for t in out.split() if t.strip()]
