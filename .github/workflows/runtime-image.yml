@@ -144,3 +144,56 @@ jobs:
           docker build --build-arg APPLIANCE=freebsd -t "$IMG:freebsd" .
           docker push "$IMG:freebsd"
           echo "pushed $IMG:freebsd"
+
+  netbsd-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    env:
+      APPLIANCE: netbsd
+    steps:
+      - uses: actions/checkout@v4
+      # netbsd 的盘/内核由独立的 netbsd-image.yml 发布到 ghcr（不走 images-and-e2e 的 artifact），
+      # 所以这里始终从 ghcr 拉——对 workflow_run 和 workflow_dispatch 都一样。
+      - name: 从 ghcr 拉 netbsd 盘+内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          d=pathlib.Path("appliance/netbsd"); d.mkdir(parents=True, exist_ok=True)
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-netbsd-disk", d/"easyfsmod-netbsd.raw.zst")
+          reg.pull("easyfsmod-netbsd-kernel", d/"kernel")
+          PY
+      - name: 归整 build context：解压盘成 8GiB 稀疏 raw + 内核统一为 kernel
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, subprocess
+          d = pathlib.Path("appliance/netbsd")
+          zst = d/"easyfsmod-netbsd.raw.zst"; target = d/"easyfsmod-netbsd.raw"
+          if zst.exists():
+              with open(zst,"rb") as f: magic=f.read(4)
+              if magic == b"\x28\xb5\x2f\xfd":
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              else:
+                  zst.rename(target)
+          if not (d/"kernel").exists():
+              for cand in ("netbsd-MICROVM","kernel"):
+                  if (d/cand).exists(): (d/cand).rename(d/"kernel"); break
+          assert target.exists() and (d/"kernel").exists(), sorted(p.name for p in d.iterdir())
+          print("netbsd 就绪:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: docker build + push (:netbsd)
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMG=ghcr.io/easydev-org/easyfsmod
+          docker build --build-arg APPLIANCE=netbsd -t "$IMG:netbsd" .
+          docker push "$IMG:netbsd"
+          echo "pushed $IMG:netbsd"

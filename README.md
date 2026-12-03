@@ -42,6 +42,7 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 |---|---|---|
 | ext4 / xfs / btrfs | debian | e2fsprogs / xfsprogs / btrfs-progs |
 | ufs / ufs2 / zfs | freebsd | newfs / zpool+zfs（base 自带）|
+| ffs / ffs2 | netbsd | newfs（FFSv2，base 自带；先 disklabel 4.2BSD）|
 
 ### 分区盘（GPT/MBR）
 
@@ -92,6 +93,7 @@ btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行�
 ```
 ghcr.io/easydev-org/easyfsmod:debian    # ext4 / xfs / btrfs（也即 :latest）
 ghcr.io/easydev-org/easyfsmod:freebsd   # ufs / ufs2 / zfs
+ghcr.io/easydev-org/easyfsmod:netbsd    # ffs / ffs2（NetBSD 原生 FFSv2）
 ```
 
 用法（目标盘用 -v 挂进来，每次编辑按需起一次 appliance、用完关；qemu 不常驻，因为块设备不能运行中热插拔）：
