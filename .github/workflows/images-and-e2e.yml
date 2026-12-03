@@ -84,9 +84,8 @@ jobs:
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
-          # 跳过 build 模式里那次幂等 pull：首次还没有 easyfsmod 的 toolchain，pull 会重试很久。
-          # 第一次就真编 bmake kernel-toolchain（30+ 分钟），编完 push 到 easyfsmod 包；之后可去掉此项。
-          EASYVM_TOOLCHAIN_REBUILD: "1"
+          # toolchain 已发布到 easyfsmod 包（freebsd-toolchain-15.1-RELEASE-...-20a83885b90b）。
+          # build 模式下 toolchain.py 会幂等 pull 命中、跳过重编（几秒）。不加 REBUILD。
         run: |
           set -eu
           python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
