@@ -79,7 +79,7 @@ Password for root = {pw}
 Change the default console to com0 = yes
 Setup a user = no
 Which disk is the root disk = sd1
-Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = whole
+Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = gpt
 Use the default label (Y/n) = yes
 Location of sets = disk
 Which disk contains the install media = sd0
@@ -411,10 +411,13 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         # drops to the UEFI Shell. At the Shell, explicitly launch the OpenBSD EFI loader from the disk.
         try:
             _wait_serial(text_so_far, ["Shell>", "UEFI Interactive Shell"], 300)
-            # refresh the device map, then try the disk's EFI loader on fs0..fs3 (whichever holds it)
-            for cmd in ("map -r", "fs0:\\EFI\\BOOT\\BOOTX64.EFI",
-                        "fs1:\\EFI\\BOOT\\BOOTX64.EFI", "fs2:\\EFI\\BOOT\\BOOTX64.EFI"):
-                ser.type(cmd); ser.enter(); time.sleep(2)
+            ser.type("map -r"); ser.enter(); time.sleep(3)
+            # try each fsN until the OpenBSD loader starts (BOOTX64 banner appears on serial)
+            for fs in ("fs0", "fs1", "fs2", "fs3"):
+                ser.type("%s:\\EFI\\BOOT\\BOOTX64.EFI" % fs); ser.enter()
+                time.sleep(3)
+                if "BOOTX64" in text_so_far() or "boot>" in text_so_far():
+                    break
             say("PHASE2: issued UEFI Shell EFI-loader commands")
         except Exception:  # noqa: BLE001
             pass
