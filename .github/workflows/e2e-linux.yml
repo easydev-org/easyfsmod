@@ -139,12 +139,16 @@ jobs:
                   ed.run("parted -s /dev/vdb mkpart efi fat32 1MiB 257MiB")
                   ed.run("parted -s /dev/vdb set 1 esp on")
                   ed.run("parted -s /dev/vdb mkpart root 257MiB 100%")
-                  ed.run("mkfs.vfat -F32 /dev/vdb1")
-                  ed.run("mkfs.btrfs -f /dev/vdb2")
-                  ed.run("mkdir -p /mnt_top && mount /dev/vdb2 /mnt_top && "
+                  # 分区建完必须建出 /dev/vdbN 节点（appliance 无 udev），否则 mkfs 会 bad superblock。
+                  parts = ed.prepare_partitions()
+                  assert len(parts) >= 2, "分区节点未创建: %r" % parts
+                  p_efi, p_root = parts[0], parts[-1]
+                  ed.run("mkfs.vfat -F32 %s" % p_efi)
+                  ed.run("mkfs.btrfs -f %s" % p_root)
+                  ed.run("mkdir -p /mnt_top && mount %s /mnt_top && "
                          "btrfs subvolume create /mnt_top/@ && "
                          "mkdir -p /mnt_top/@/etc && echo GPT-BTRFS-OK > /mnt_top/@/etc/os-release && "
-                         "umount /mnt_top")
+                         "umount /mnt_top" % p_root)
                   # 不 size_gib 截断（GPT 备份头在盘尾，截大后内核会拒扫分区）。也保留 qcow2 原样。
               # 直接对 qcow2 读回（少一次 raw 转换；partition="auto" 定位 vdb2 根 @）。
               with Editor("/tmp/e", fs="btrfs", partition="auto") as ed:

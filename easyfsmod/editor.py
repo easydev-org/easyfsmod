@@ -189,6 +189,15 @@ class Editor:
 
     # ------------------------------------------------------------------ partition resolution
 
+    def prepare_partitions(self) -> list[str]:
+        """确保目标盘的分区设备节点存在（rereadpt + mknod），返回分区列表。
+
+        在 guest 里对整盘分区（parted/sfdisk）后、或读回带分区的盘前，先调它：appliance 没有 udev，
+        /dev/vdbN 不会被自动创建；不建节点，mkfs/mount 都会 `could not find special device` /
+        `bad superblock`。返回的分区可直接 mkfs/mount。
+        """
+        return self._partition_devices()
+
     def _partition_devices(self) -> list[str]:
         """枚举目标盘（self._device）上真实存在的分区设备。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
         base = self._device
