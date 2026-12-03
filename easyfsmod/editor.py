@@ -127,12 +127,17 @@ class Editor:
         return self
 
     def _ensure_mkfs_tool(self) -> None:
-        """确保 guest 里有该 fs 的 mkfs 工具（debian：apt 装 btrfs-progs/xfsprogs；ext4 自带）。"""
-        need = {"ext4": None, "btrfs": "btrfs-progs", "xfs": "xfsprogs",
+        """确保 guest 里有该 fs 的 mkfs 工具（debian：apt 装 e2fsprogs/xfsprogs/btrfs-progs）。
+
+        MEASURED: 新 debian appliance（纯文件构建，未预装 e2fsprogs）里 `mkfs.ext4: not found`——
+        LXC debian rootfs 的 base 不自带 e2fsprogs。所以 ext4 也要确保。幂等：命令存在就不装；
+        装到 appliance 盘（rw），下次复用。bsd 的 newfs/zpool 在 base（不用装）。
+        """
+        # fs -> 需要的 debian 包（None 表示 BSD base 自带，不用 apt）
+        need = {"ext4": "e2fsprogs", "btrfs": "btrfs-progs", "xfs": "xfsprogs",
                 "ufs": None, "ufs2": None, "zfs": None}.get(self.fs)
         if not need:
-            return  # ext4 用 base 的 e2fsprogs；bsd 的 newfs/zpool 在 base
-        # 幂等：命令存在就不装；debian 系才有 apt。
+            return
         self._must("command -v mkfs.%s >/dev/null 2>&1 || "
                    "(export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
                    "apt-get install -y --no-install-recommends %s)"
