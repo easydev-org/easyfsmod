@@ -124,4 +124,33 @@ jobs:
                   ed.umount()
               assert got.strip() == "SYSTEM-ROOT-BTRFS", "btrfs @ 子卷未自动挂载: %r" % got
               print("btrfs @ 子卷系统盘 PASSED:", got.strip())
+
+              # = GPT 分区盘（vdb1 EFI + vdb2 btrfs 根 @）——验证 partition="auto" ============
+              # 已装系统的盘是整盘分区表，直接 mount /dev/vdb 会 bad superblock。分区盘必须挂分区。
+              gpt = "/tmp/e/gpt.qcow2"
+              sp.run(["qemu-img", "create", "-f", "qcow2", gpt, "1G"], check=True)
+              with Editor("/tmp/e", fs="btrfs") as ed:
+                  ed.open(gpt)
+                  # 对 /dev/vdb 建 GPT：vdb1 = 256M EFI(fat32), vdb2 = 剩余 btrfs(@)
+                  ed._ensure_mkfs_tool()
+                  ed.run("command -v parted >/dev/null || (apt-get update -y >/dev/null 2>&1 && "
+                         "apt-get install -y --no-install-recommends parted dosfstools)")
+                  ed.run("parted -s /dev/vdb mklabel gpt")
+                  ed.run("parted -s /dev/vdb mkpart efi fat32 1MiB 257MiB")
+                  ed.run("parted -s /dev/vdb set 1 esp on")
+                  ed.run("parted -s /dev/vdb mkpart root 257MiB 100%")
+                  ed.run("mkfs.vfat -F32 /dev/vdb1")
+                  ed.run("mkfs.btrfs -f /dev/vdb2")
+                  ed.run("mkdir -p /mnt_top && mount /dev/vdb2 /mnt_top && "
+                         "btrfs subvolume create /mnt_top/@ && "
+                         "mkdir -p /mnt_top/@/etc && echo GPT-BTRFS-OK > /mnt_top/@/etc/os-release && "
+                         "umount /mnt_top")
+                  ed.close("/tmp/e/gpt.raw", format="raw", size_gib=8)
+              # partition="auto"：应跳过 EFI(vdb1)、在 vdb2 上找到 btrfs 根(@)，读到 os-release。
+              with Editor("/tmp/e", fs="btrfs", partition="auto") as ed:
+                  ed.open("/tmp/e/gpt.raw", format="raw").mount()
+                  got = ed.read("/etc/os-release").decode()
+                  ed.umount()
+              assert got.strip() == "GPT-BTRFS-OK", "GPT 分区 btrfs 根自动定位失败: %r" % got
+              print("GPT 分区盘 partition=auto PASSED:", got.strip())
           PY

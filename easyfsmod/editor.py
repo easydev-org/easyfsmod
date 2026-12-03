@@ -41,10 +41,18 @@ class Editor:
                  appliance_disk: pathlib.Path | str | None = None,
                  append: str | None = None,
                  mount_point: str = MOUNT_POINT, mem_mib: int = 2048,
-                 accel: str | None = None, cpu: str | None = None):
+                 accel: str | None = None, cpu: str | None = None,
+                 partition: int | str | None = None):
         self.work = pathlib.Path(work)
         self.fs = fs
         self.mount_point = mount_point
+        # 目标盘可能是「带分区表的整盘」（GPT: /dev/vdb1 EFI + /dev/vdb2 根）。此时直接 mount 整盘会
+        # `bad superblock`——必须挂到某个分区上。
+        #   partition=None     挂整盘（现状；裸文件系统盘 / 新建盘）
+        #   partition=N        挂 /dev/vdbN（FreeBSD GPT 是 /dev/vtbd1pN）
+        #   partition="auto"   扫分区：按 fstype==fs 匹配，优先能挂到根（含 etc/ 或 btrfs 的 @）的那个
+        self._partition = partition
+        self._resolved_device: str | None = None
         from .images import image_for
         self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
@@ -154,27 +162,102 @@ class Editor:
                    "确保 mkfs.%s 工具" % self.fs, timeout=15 * 60)
 
     def mount(self, *, subvol: str | None = None) -> "Editor":
-        """挂载 /dev/vdb 到 mount_point。
+        """挂载目标到 mount_point。
+
+        = 分区表（关键）=========================================================================
+        目标盘可能是带 GPT 的整盘（/dev/vdb1 EFI + /dev/vdb2 根）。直接 `mount /dev/vdb` 会
+        `bad superblock`——必须先定位根分区。`partition` 参数控制：
+          None      挂整盘（裸文件系统盘）
+          N         挂第 N 个分区
+          "auto"    用 blkid 扫 /proc/partitions 的分区，按 fstype 匹配 fs、优先能当根的分区
+        解析出的设备存 self._resolved_device，mount/umount 都用它。
 
         = btrfs 的子卷问题（关键）=================================================================
         已装系统的 btrfs 盘根通常不在顶层（subvolid=5），而在一个子卷里（`@`、`@root`、`@rootfs` 等；
-        manjaro/cachyos/anduinos 用 `@`）。`mount /dev/vdb /mnt` 只挂顶层（空的，没有 /etc），
+        manjaro/cachyos/anduinos 用 `@`）。`mount <dev> /mnt` 只挂顶层（空的，没有 /etc），
         找不到系统文件。所以 btrfs 必须先挂顶层 → 找根子卷 → 用 `-o subvol=<name>` 重挂。
         ext4/xfs 直接挂。传 `subvol=` 可显式指定，跳过探测。
         """
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
+        dev = self._resolve_device()
         if self.fs == "btrfs":
-            self._mount_btrfs(subvol)
+            self._mount_btrfs(dev, subvol)
         else:
-            self._must("mount %s %s" % (self._device, self.mount_point), "mount " + self._device)
+            self._must("mount %s %s" % (dev, self.mount_point), "mount " + dev)
         self._mounted = True
         return self
 
-    def _mount_btrfs(self, subvol: str | None) -> None:
+    # ------------------------------------------------------------------ partition resolution
+
+    def _partition_devices(self) -> list[str]:
+        """枚举目标盘（self._device）上的分区设备名。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
+        base = self._device
+        if self._appliance_name == "freebsd":
+            # FreeBSD GPT 分区：/dev/vtbd1p1, p2 ...
+            return ["%sp%d" % (base, i) for i in range(1, 17)]
+        # Linux：sysfs 里 /sys/block/<disk>/ 下的 <disk>N 就是分区；拼成 /dev/<disk>N。
+        disk = base.lstrip("/dev/")   # vdb
+        st, out = self.run("ls -1 /sys/block/%s/ 2>/dev/null | grep -E '^%s[0-9]+$'"
+                           % (disk, disk))
+        names = ["/dev/" + tok.strip() for tok in out.split() if tok.strip().startswith(disk)]
+        if not names:
+            # 兜底：按 convention 生成（blkid 会对不存在的设备返回空，安全）。
+            names = ["%s%d" % (base, i) for i in range(1, 17)]
+        return sorted(set(names), key=lambda s: (len(s), s))
+
+    def _blkid_type(self, dev: str) -> str | None:
+        st, out = self.run("blkid -o value -s TYPE %s 2>/dev/null" % dev)
+        t = out.strip()
+        return t or None
+
+    def _resolve_device(self) -> str:
+        """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
+        if self._resolved_device:
+            return self._resolved_device
+        if self._partition is None:
+            self._resolved_device = self._device
+            return self._resolved_device
+        devs = self._partition_devices()
+        if isinstance(self._partition, int):
+            want = ("%sp%d" % (self._device, self._partition)
+                    if self._appliance_name == "freebsd" else "%s%d" % (self._device, self._partition))
+            if not any(d == want for d in devs):
+                # 也可能设备还没出现；直接用（mount 时报错更明确）
+                pass
+            self._resolved_device = want
+            return want
+        # partition == "auto"：按 fstype 匹配，优先能当根的分区。
+        fstype = {"ext4": "ext4", "xfs": "xfs", "btrfs": "btrfs",
+                  "ufs": "ufs", "ufs2": "ufs", "zfs": "zfs_member"}.get(self.fs, self.fs)
+        candidates = []
+        for d in devs:
+            t = self._blkid_type(d)
+            if t and (t == fstype or (fstype == "ufs" and t.startswith("ufs"))):
+                candidates.append(d)
+        if not candidates:
+            raise SystemExit(
+                "easyfsmod: partition='auto' 但 %s 上没找到 %s 分区（发现的分区: %s）。"
+                "用 partition=<N> 显式指定，或 partition=None 挂整盘。"
+                % (self._device, fstype, devs))
+        # 多个候选（如 /boot 和 / 都是 ext4）：挑「能当根」的那个——挂上后含 etc/ 或 btrfs 有 @。
+        best = candidates[0]
+        for d in candidates:
+            st, out = self.run("mkdir -p /tmp/_probe; "
+                               "mount -o ro %s /tmp/_probe 2>/dev/null && "
+                               "( [ -d /tmp/_probe/etc ] && echo ROOT || "
+                               "  ( [ -d /tmp/_probe/@ ] || [ -d /tmp/_probe/@root ] ) && echo ROOT ); "
+                               "umount /tmp/_probe 2>/dev/null || true" % d)
+            if "ROOT" in out:
+                best = d
+                break
+        self._resolved_device = best
+        return best
+
+    def _mount_btrfs(self, dev: str, subvol: str | None) -> None:
         # 顶层挂到临时点，找子卷（顶层 subvolid=5 里有 @/@root 等目录）。
         top = self.mount_point + "_top"
         self._must("mkdir -p %s" % top, "mkdir tmp mount")
-        self._must("mount %s %s" % (self._device, top), "mount btrfs top-level")
+        self._must("mount %s %s" % (dev, top), "mount btrfs top-level")
         try:
             if subvol is None:
                 # 常见根子卷名，按优先级探测（目录存在即是）。
@@ -189,18 +272,17 @@ class Editor:
                             cand = name
                             break
                 if cand is None:
-                    # 顶层本身就是根（未用 @ 布局）：直接用它当挂载点即可，但我们要挂到 mount_point。
-                    # 顶层已挂在 top；把 mount_point 也指向同内容不合规，改为用 subvolid=5 重挂。
+                    # 顶层本身就是根（未用 @ 布局）：直接用 subvolid=5 重挂。
                     cand = ""  # 空 = 顶层
                 subvol = cand
             self._must("umount %s" % top, "umount top after probe")
             if subvol:
-                self._must("mount -o subvol=%s %s %s" % (subvol, self._device, self.mount_point),
+                self._must("mount -o subvol=%s %s %s" % (subvol, dev, self.mount_point),
                            "mount btrfs subvol=%s" % subvol)
                 self._must("echo mounted subvol=%s" % subvol, "note")
             else:
                 # 顶层就是根
-                self._must("mount %s %s" % (self._device, self.mount_point), "mount btrfs top-level as root")
+                self._must("mount %s %s" % (dev, self.mount_point), "mount btrfs top-level as root")
         except Exception:
             # 失败也要把临时挂载清掉，避免残留。
             self.run("umount %s 2>/dev/null || true" % top)

@@ -43,6 +43,20 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 | ext4 / xfs / btrfs | debian | e2fsprogs / xfsprogs / btrfs-progs |
 | ufs / ufs2 / zfs | freebsd | newfs / zpool+zfs（base 自带）|
 
+### 分区盘（GPT/MBR）
+
+目标盘若是**带分区表的整盘**（如 `vda1`=EFI + `vda2`=根），直接 `mount` 整盘会 `bad superblock`。
+用 `partition` 指定挂哪个分区：
+
+```python
+Editor(work, fs="btrfs", partition="auto")   # 扫分区，按 fs 自动找根分区（跳过 EFI）
+Editor(work, fs="ext4",  partition=2)        # 显式挂第 2 个分区
+Editor(work, fs="ext4")                      # 不给 = 挂整盘（裸文件系统盘）
+```
+
+`partition="auto"` 用 `blkid` 按 fstype 匹配，多个候选时优先「能当根」的那个（挂上后含 `etc/`，或
+btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行。CLI 用 `--partition 2` / `--partition auto`。
+
 ### 边界：谁的文件系统，用谁的 guest 去改
 
 原则是**不拿 A 系统的工具写 B 系统的盘**——同族不等于同一实现，用错工具可能损坏盘：

@@ -33,6 +33,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="目标盘的文件系统，决定用哪个 appliance（debian/freebsd）")
     ap.add_argument("--source", required=True, help="要编辑的盘（qcow2/raw）")
     ap.add_argument("--source-format", default="qcow2", choices=["qcow2", "raw", "vmdk", "vdi"])
+    ap.add_argument("--partition", default=None,
+                    help="目标盘是带分区表的整盘时，挂哪个分区：分区号(如 2) 或 auto（按 fs 自动找根分区）。"
+                         "不给则挂整盘（裸文件系统盘）")
     ap.add_argument("--mkfs", action="store_true", help="先 mkfs 目标盘（新建文件系统）")
     ap.add_argument("--label", default=None, help="mkfs 卷标")
     ap.add_argument("--op", action="append", default=[], help="guest 内执行的一条 shell 命令（可重复）")
@@ -52,7 +55,10 @@ def main(argv: list[str] | None = None) -> int:
         ops += [ln for ln in pathlib.Path(a.op_file).read_text().splitlines() if ln.strip()]
 
     try:
-        with Editor(a.work, fs=a.fs) as ed:
+        part = a.partition
+        if part is not None and part != "auto":
+            part = int(part)  # 数字字符串 → int；无效值这里抛出，给清晰报错
+        with Editor(a.work, fs=a.fs, partition=part) as ed:
             ed.open(a.source, format=a.source_format)
             if a.mkfs:
                 ed.mkfs(label=a.label)
