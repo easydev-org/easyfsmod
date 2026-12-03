@@ -607,19 +607,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
 
-    # FreeBSD sets 记录 owner=root；裸 runner 非 root 解包会落成 runner uid，FreeBSD init 要求
-    # /etc/login.conf 等归 root（否则 `_secure_path: not owned by root` 拒绝起 agent）。makefs 保留
-    # owner，所以 makefs 前 sudo chown 整个 tree 为 0:0。
-    subprocess.run(["sudo", "chown", "-R", "0:0", str(root)], check=True)
     makefs = _freebsd_makefs(work)
     if makefs is None:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
                          % work)
     raw = work / "freebsd.raw"
-    # tree 已 chown 0:0，非 root makefs 读不了 root 的 0700 目录 → makefs 用 sudo；raw 再 chown 回。
-    subprocess.run(["sudo", makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES,
-                    "-o", "version=2", str(raw), str(root)], check=True)
-    subprocess.run(["sudo", "chown", "%d:%d" % (os.getuid(), os.getgid()), str(raw)], check=True)
+    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2)")
     _check_ufs2_superblock(raw)
     seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
     say("compressing %s -> .zst" % raw.name)

@@ -74,49 +74,51 @@ jobs:
 
   build-freebsd:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    # 裸 runner：toolchain 与内核在同一 $PWD 路径下（toolchain artifact 的 obj 路径与此一致，内核才能
-    # 复用 toolchain——容器里的 /__w 路径会与 artifact 记录的 /home/runner 路径失配，导致 config not found）。
-    # FreeBSD sets 的 root-owned 文件用 sudo 处理（见 build_appliance 的 chown）。
+    timeout-minutes: 60
+    # = 和 microvm 原版一致：整个构建在 easyvm-client 容器（ROOT）里 =====================
+    # root 解包 FreeBSD sets → /etc/login.conf 等 owner 天然 root（无 login.conf 问题）；makefs 也 root。
+    # toolchain + 内核已在 easyfsmod 包发布（easyfsmod-freebsd-kernel；toolchain 只在“编内核”时需要）。
+    # 本 job 不编内核（直接 pull 已发布的内核单文件，路径无关），所以不需要 toolchain，只做 makefs 造盘。
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW
     steps:
       - uses: actions/checkout@v4
-      - name: 依赖（toolchain 编译需要 bmake/clang 依赖）
+      - name: 依赖（容器内 root，无 sudo）
         run: |
           set -eu
-          sudo apt-get update
-          sudo apt-get install -y qemu-utils zstd parted e2fsprogs \
-            bmake build-essential libarchive-dev libbz2-dev liblzma-dev libssl-dev \
-            libncurses-dev bc libelf-dev
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: FreeBSD toolchain（在 easyfsmod 本仓库构建并发布，彻底不依赖 microvm）
+      - name: 拉 FreeBSD toolchain（只为拿 makefs；--pull 复用已发布 artifact，不重编）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
-          # toolchain 已发布到 easyfsmod 包（freebsd-toolchain-15.1-RELEASE-...-20a83885b90b）。
-          # build 模式下 toolchain.py 会幂等 pull 命中、跳过重编（几秒）。不加 REBUILD。
         run: |
           set -eu
-          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
-
-      - name: FreeBSD 内核（本仓库用 toolchain 构建，不依赖 microvm）
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull
+      - name: 拉 FreeBSD 内核（已发布的单文件 artifact，路径无关）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p img-bsd
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-freebsd-kernel", pathlib.Path("img-bsd/freebsd-kern.bin"))
+          print("kernel pulled")
+          PY
+      - name: freebsd appliance（makefs 造带 agent 的盘）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-bsd
-        run: |
-          set -eu
-          # freebsd-kernel.py 用刚建好的 toolchain（img-bsd/freebsd-obj 的 marker）编译内核，
-          # 产出 img-bsd/freebsd-kern.bin。彻底不拉 microvm。
-          python3 easyfsmod/builder/freebsd-kernel.py --work "$PWD/img-bsd"
-
-      - name: freebsd appliance
-        env:
-          GITHUB_TOKEN: "${{ github.token }}"
-          EASYVM_WORK: ${{ github.workspace }}/img-bsd
-        # 非 sudo 跑（需要 easyvm 环境）；build_appliance 内部用 `sudo chown -R 0:0 tree` 让
-        # makefs 保留 root owner（FreeBSD init 要求 /etc/login.conf 归 root，否则拒不 agent）。
         run: python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
-      - name: 推 freebsd 镜像
+      - name: 推 freebsd 镜像（盘 + 已拉的内核）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
