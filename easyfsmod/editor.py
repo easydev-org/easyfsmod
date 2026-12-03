@@ -197,27 +197,25 @@ class Editor:
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        # 关键：appliance 里既没有 udev/mdev 自动建分区节点，内核对这块 attach 的整盘也可能没扫分区表。
+        # appliance 里没有 udev/mdev 建分区节点，内核对 attach 的整盘也可能没扫分区表。三步：
         #   1) blockdev --rereadpt / partprobe 让内核重读分区表；
-        #   2) 读 /proc/partitions 里该盘的分区，缺 /dev/name 就 mknod（agent 用 sh -c，$() 生效）。
+        #   2) 用 sysfs /sys/block/<disk>/<part>/dev（内容 "major:minor"）枚举分区——
+        #      MEASURED：guest 的 awk 匹配 [0-9]+$ 失效（返回空），所以不用 awk/partitions，用 sysfs；
+        #   3) 缺 /dev/<part> 就 mknod b major minor。
         self.run(
             "blockdev --rereadpt %s 2>/dev/null; partprobe %s 2>/dev/null; "
             "partx -u %s 2>/dev/null; true" % (base, base, base))
-        # 直接一行 awk 输出 "maj min name"，shell while 读取 mknod。不用嵌套 $(awk -v)。
-        st, out = self.run(
-            "mkdir -p /dev; "
-            "awk '$4 ~ /^%s[0-9]+$/ {print $1, $2, $4}' /proc/partitions | "
-            "while read maj min name; do "
-            "  if [ ! -e /dev/$name ]; then mknod /dev/$name b $maj $min; "
-            "    echo \"mknod /dev/$name b $maj $min -> $?\"; fi; "
-            "done; true" % disk)
+        self.run(
+            "for d in /sys/block/%s/%s[0-9]*/dev; do "
+            "  [ -e \"$d\" ] || continue; "
+            "  n=$(basename $(dirname \"$d\")); "
+            "  dev=$(cat \"$d\"); "                       # 254:17
+            "  [ -e /dev/$n ] || mknod /dev/$n b ${dev%%:*} ${dev##*:}; "
+            "done; true" % (disk, disk))
         # 只返回真实存在的分区。
         st, out2 = self.run(
             "for d in /dev/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done" % disk)
         names = [t.strip() for t in out2.split() if t.strip()]
-        if not names and out.strip():
-            # mknod 有输出却没建出节点：把 mknod 的报错显示出来，帮助诊断（如 /dev 只读）。
-            raise SystemExit("easyfsmod: mknod 分区节点失败:\n%s" % out[-800:])
         return sorted(set(names), key=lambda s: (len(s), s))
 
     def _partition_diagnostics(self) -> str:
