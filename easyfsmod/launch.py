@@ -36,10 +36,17 @@ class Appliance:
                  mem_mib: int = 2048, smp: int = 4, cpu: str | None = None,
                  accel: str | None = None, agent_token: str = "",
                  agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None,
-                 machine: str | None = None):
+                 machine: str | None = None,
+                 boot_mode: str = "direct",
+                 ovmf_code: str | None = None, ovmf_vars: str | None = None):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
-        self.kernel = pathlib.Path(kernel)
+        # boot_mode:
+        #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - Linux, FreeBSD, NetBSD.
+        #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos.
+        #               In this mode `kernel` is unused; the appliance disk must be bootable.
+        self.boot_mode = boot_mode
+        self.kernel = pathlib.Path(kernel) if kernel else None
         self.appliance_disk = pathlib.Path(appliance_disk)
         self.target = pathlib.Path(target)
         self.target_format = target_format
@@ -52,9 +59,13 @@ class Appliance:
         self.agent_token = agent_token
         self.agent_port = agent_port
         self.extra = list(extra or ())
+        self.ovmf_code = ovmf_code
+        self.ovmf_vars = ovmf_vars
         self.console = self.work / "console.log"
+        self.qmp_path = self.work / "qmp.sock"
         self.proc: subprocess.Popen | None = None
         self.host_port: int | None = None
+        self._qmp = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -87,16 +98,26 @@ class Appliance:
                 % (kvm, os.getuid()))
 
     def argv(self) -> list[str]:
-        for p in (self.kernel, self.appliance_disk, self.target):
+        paths = [self.appliance_disk, self.target]
+        if self.boot_mode == "direct" and self.kernel is not None:
+            paths.append(self.kernel)
+        for p in paths:
             if not p.exists():
                 raise SystemExit("easyfsmod: missing %s" % p)
         self.host_port = _free_port()
         self._check_accel()
+
+        if self.boot_mode == "firmware":
+            return self._argv_firmware()
+        return self._argv_direct()
+
+    def _argv_direct(self) -> list[str]:
         return [
             "qemu-system-x86_64",
             "-machine", self._machine(),
             "-cpu", self._cpu(), "-smp", str(self.smp), "-m", str(self.mem_mib),
             "-serial", "file:%s" % self.console, "-display", "none",
+            "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
             # /dev/vda - the appliance
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "virtio-blk-device,drive=appl",
@@ -113,7 +134,47 @@ class Appliance:
             "-append", self.append,
         ] + self.extra
 
-    def start(self, *, agent_timeout: float = 360) -> "Appliance":
+    def _argv_firmware(self) -> list[str]:
+        """q35 + OVMF + boot the appliance's OWN bootloader (OpenBSD, illumos).
+
+        These systems have no PVH/`-kernel` entry: they are started by their own bootloader, which the
+        UEFI firmware must run from the appliance disk. So:
+          - `-machine q35,accel=...,vmport=off` (PCIe bus, the firmware needs it; vmport=off per
+            easyvm's measured note so a virtio-tablet/absolute pointer binds);
+          - OVMF as a pflash pair (code read-only, vars writable) - the firmware - instead of `-kernel`;
+          - `virtio-blk-pci` / `virtio-net-pci` (q35 is PCIe, not the microvm MMIO bus);
+          - the APPLIANCE disk carries bootindex=0, the TARGET bootindex=1, so the firmware boots the
+            appliance (which runs the agent), and the target is just attached storage to edit.
+        """
+        if not self.ovmf_code or not self.ovmf_vars:
+            raise SystemExit(
+                "easyfsmod: boot_mode=firmware needs ovmf_code + ovmf_vars (OVMF pflash pair); "
+                "install ovmf / OVMF.fd and point EASYFSMOD_OVMF_CODE / EASYFSMOD_OVMF_VARS at them")
+        for p in (self.ovmf_code, self.ovmf_vars):
+            if not pathlib.Path(p).exists():
+                raise SystemExit("easyfsmod: missing firmware %s" % p)
+        return [
+            "qemu-system-x86_64",
+            "-machine", self._machine(),
+            "-cpu", self._cpu(), "-smp", str(self.smp), "-m", str(self.mem_mib),
+            "-serial", "file:%s" % self.console, "-display", "none",
+            "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
+            # UEFI firmware: code pflash (read-only) + writable var store.
+            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % self.ovmf_code,
+            "-drive", "if=pflash,format=raw,file=%s" % self.ovmf_vars,
+            # the appliance disk: the firmware boots its OWN bootloader (index 0).
+            "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
+            "-device", "virtio-blk-pci,drive=appl,bootindex=0",
+            # the TARGET disk: attached storage to edit (index 1).
+            "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
+                      % (self.target, self.target_format),
+            "-device", "virtio-blk-pci,drive=target,bootindex=1",
+            # the agent's channel
+            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
+            "-device", "virtio-net-pci,netdev=agentnet",
+        ] + self.extra
+
+    def start(self, *, agent_timeout: float = 360, wait_agent: bool = True) -> "Appliance":
         from .agent import Agent
         cmd = self.argv()
         # A STALE console makes a wait pass instantly on a machine that has not booted.
@@ -121,7 +182,15 @@ class Appliance:
             os.unlink(self.console)
         except FileNotFoundError:
             pass
+        try:
+            os.unlink(self.qmp_path)
+        except FileNotFoundError:
+            pass
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        if not wait_agent:
+            # installer/console-driven boot: no agent yet. Wait for the qmp socket only.
+            self._wait_qmp(timeout=30)
+            return self
         deadline = time.time() + agent_timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -133,6 +202,69 @@ class Appliance:
         self.stop()
         raise SystemExit("easyfsmod: agent never answered on :%d (%.0fs).\n%s"
                          % (self.host_port, agent_timeout, self._console_tail()))
+
+    # ------------------------------------------------------------------ QMP (console control)
+
+    def _wait_qmp(self, timeout: float = 30) -> None:
+        import time as _t
+        deadline = _t.time() + timeout
+        while _t.time() < deadline:
+            if self.qmp_path.exists():
+                try:
+                    self._qmp_connect()
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            _t.sleep(0.3)
+        raise SystemExit("easyfsmod: qmp socket never appeared at %s\n%s"
+                         % (self.qmp_path, self._console_tail()))
+
+    def _qmp_connect(self) -> None:
+        import json as _json
+        import socket as _socket
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.connect(str(self.qmp_path))
+        f = s.makefile("rwb")
+        _json.loads(f.readline())          # greeting
+        self._qmp_send(f, {"execute": "qmp_capabilities"})
+        self._qmp = (s, f)
+
+    def _qmp_send(self, f, obj: dict) -> dict:
+        import json as _json
+        f.write((_json.dumps(obj) + "\n").encode())
+        f.flush()
+        while True:
+            line = f.readline()
+            if not line:
+                raise RuntimeError("qmp closed")
+            msg = _json.loads(line)
+            if "event" in msg and "return" not in msg and "error" not in msg:
+                continue               # skip async events
+            return msg
+
+    def qmp(self, execute: str, **args) -> dict:
+        """Send one QMP command, return its 'return' (raising on 'error')."""
+        if self._qmp is None:
+            self._wait_qmp()
+        _s, f = self._qmp
+        msg = self._qmp_send(f, {"execute": execute, "arguments": args} if args
+                             else {"execute": execute})
+        if "error" in msg:
+            raise RuntimeError("qmp %s: %s" % (execute, msg["error"]))
+        return msg.get("return")
+
+    def sendkey(self, *keys: str) -> None:
+        """Type keys via QEMU's HMP sendkey (x86 scancodes). Each arg is one key name, e.g. 'a', 'ret'."""
+        for k in keys:
+            self.qmp("human-monitor-command", **{"command-line": "sendkey %s" % k})
+
+    def type_string(self, text: str) -> None:
+        """Type an ASCII string one key at a time (sendkey)."""
+        for ch in text:
+            self.sendkey(_keyname(ch))
+
+    def console_text(self, n: int = 200000) -> str:
+        return self._console_tail(n)
 
     def agent(self):
         from .agent import Agent
@@ -178,3 +310,31 @@ def _free_port() -> int:
     p = s.getsockname()[1]
     s.close()
     return p
+
+
+# qemu sendkey key names for the ASCII chars we actually type (installer answers, passwords, paths).
+# Ref: https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html sendkey (QKeyCode names).
+_KEYMAP = {
+    " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "_": "shift-minus",
+    ".": "dot", "/": "slash", ":": "shift-semicolon", "=": "equal",
+    ",": "comma", "?": "shift-slash", "@": "shift-2", "*": "shift-8",
+    "\"": "shift-apostrophe", "'": "apostrophe", ";": "semicolon",
+    "!": "shift-1", "#": "shift-3", "$": "shift-4", "%": "shift-5",
+    "&": "shift-7", "(": "shift-9", ")": "shift-0", "+": "shift-equal",
+    "|": "shift-backslash", "\\": "backslash", "[": "bracket_left",
+    "]": "bracket_right", "{": "shift-bracket_left", "}": "shift-bracket_right",
+    "<": "shift-comma", ">": "shift-dot", "~": "shift-grave", "`": "grave_accent",
+    "^": "shift-6",
+}
+
+
+def _keyname(ch: str) -> str:
+    """Map one ASCII char to a qemu sendkey key name."""
+    if ch in _KEYMAP:
+        return _KEYMAP[ch]
+    low = ch.lower()
+    if low != ch:                       # uppercase letter
+        return "shift-" + low
+    if ("a" <= ch <= "z") or ("0" <= ch <= "9"):
+        return ch
+    raise SystemExit("easyfsmod: no sendkey mapping for %r" % ch)

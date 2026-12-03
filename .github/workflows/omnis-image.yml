@@ -1,0 +1,59 @@
+name: omnis-image
+
+# 构建并发布 illumos(OmniOS) appliance：从官方 cloud vmdk 启动一次 + cloud-init 注入 agent，固化盘。
+#   easyfsmod-omnis-disk   已装好系统 + easyvm-agent(SMF) 的 illumos 盘（无 kernel，q35+OVMF 自引导）
+# 只手动触发。需要 q35 + OVMF（runner 自带 /usr/share/OVMF）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-omnis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: 启用 KVM（无 /dev/kvm 直接失败，禁止静默 TCG——illumos 首启在 TCG 下会超时）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+      - name: 依赖（qemu + OVMF + genisoimage + zstd）
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf genisoimage zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 构建 OmniOS appliance（cloud vmdk + cloud-init seed + agent）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYFSMOD_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          EASYFSMOD_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+        run: |
+          set -eu
+          EASYVM_WORK="$PWD/img-omnis" python3 -c "
+          import os, pathlib, sys
+          sys.path.insert(0, '.')
+          from easyfsmod.builder import omnis
+          omnis.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
+          "
+      - name: 推 OmniOS 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-omnis")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-omnis-disk", w/"omnis.raw.zst")]))
+          print("pushed omnis disk")
+          PY

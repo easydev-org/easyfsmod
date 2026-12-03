@@ -102,13 +102,24 @@ class Editor:
     def start(self) -> "Editor":
         if self.target is None:
             raise SystemExit("easyfsmod: call open(<disk>) before start()")
-        # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）；Linux 用 acpi=on。
-        machine = ("microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
-                   if self._appliance_name in ("freebsd", "netbsd") else None)
-        self.app = Appliance(self.work, kernel=self._kernel, appliance_disk=self._appliance_disk,
+        import os
+        boot_mode, machine = "direct", None
+        ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE")
+        ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
+        if self._appliance_name in ("openbsd", "illumos"):
+            # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
+            boot_mode = "firmware"
+            machine = "q35,accel=kvm:tcg,vmport=off"
+        elif self._appliance_name in ("freebsd", "netbsd"):
+            # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）。
+            machine = "microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
+        self.app = Appliance(self.work,
+                             kernel=self._kernel if boot_mode == "direct" else None,
+                             appliance_disk=self._appliance_disk,
                              target=self.target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
-                             accel=self._accel, cpu=self._cpu, machine=machine)
+                             accel=self._accel, cpu=self._cpu, machine=machine,
+                             boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars)
         self.app.start()
         self.agent = self.app.agent()
         return self

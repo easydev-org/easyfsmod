@@ -53,6 +53,9 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
     """
     kern_name = "vmlinuz" if appliance == "debian" else "kernel"
     raw_name = "easyfsmod-%s.raw" % appliance
+    # firmware appliances (openbsd/illumos) have NO kernel artifact: the appliance disk carries its
+    # own bootloader and the firmware boots it. kernel is then None.
+    needs_kernel = appliance not in ("openbsd", "illumos", "omnis")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)
@@ -61,12 +64,14 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
         roots.append(pathlib.Path(env) / appliance)
     for r in roots:
         raw, kern = r / raw_name, r / kern_name
-        if raw.exists() and kern.exists():
-            return raw, kern
+        have_raw = raw.exists()
+        have_kern = kern.exists() if needs_kernel else True
+        if have_raw and have_kern:
+            return raw, (kern if needs_kernel else None)
         # 压缩盘（*_appliance.raw.zst）：运行时镜像里 freebsd 盘是稀疏 128G，直接 COPY 进 docker
         # 会把稀疏洞实体化成巨大体积；所以镜像里放 .zst（~200MiB），这里首次使用时解压到 <work>。
         zst = r / (raw_name + ".zst")
-        if zst.exists() and kern.exists():
+        if zst.exists() and have_kern:
             out = pathlib.Path(work or os.environ.get("EASYFSMOD_WORK", "/tmp")) / appliance
             out.mkdir(parents=True, exist_ok=True)
             target = out / raw_name
@@ -74,7 +79,7 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
                 import subprocess
                 subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(zst), "-o", str(target)],
                                check=True)
-            return target, kern
+            return target, (kern if needs_kernel else None)
     raise SystemExit(
         "easyfsmod: 找不到 %s appliance 的本地盘/内核（查过 %s）。\n"
         "appliance 盘与内核是部署期提供的（运行时镜像已内置到 $EASYFSMOD_APPLIANCE_DIR），"
