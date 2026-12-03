@@ -91,21 +91,21 @@ jobs:
           set -eu
           python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
 
+      - name: FreeBSD 内核（本仓库用 toolchain 构建，不依赖 microvm）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-bsd
+        run: |
+          set -eu
+          # freebsd-kernel.py 用刚建好的 toolchain（img-bsd/freebsd-obj 的 marker）编译内核，
+          # 产出 img-bsd/freebsd-kern.bin。彻底不拉 microvm。
+          python3 easyfsmod/builder/freebsd-kernel.py --work "$PWD/img-bsd"
+
       - name: freebsd appliance
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-bsd
         run: python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
-      - name: 拉 FreeBSD 内核
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import os, pathlib
-          from easyvm.oci import Registry
-          reg=Registry("ghcr.io","easydev-org/easyvm-microvm",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("freebsd-kern.bin", pathlib.Path("img-bsd/freebsd-kern.bin")); print("kernel ok")
-          PY
       - name: 推 freebsd 镜像
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
