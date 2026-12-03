@@ -508,6 +508,9 @@ def main() -> int:
     #
     # THE SIZE IS SMALL AND THE 128 GiB DISK IS PADDED SPARSE LATER (`seedboot.sparse_ufs_disk`), because
     # makefs writes every zero of `-s` in full - a 128 GiB makefs does not fit a CI runner.
+    # FreeBSD sets 记录 owner=root；CI 裸 runner 非 root 解包会落成 runner uid，FreeBSD init 要求
+    # /etc/login.conf 等归 root。makefs 保留 owner，所以先 sudo chown tree 0:0。
+    subprocess.run(["sudo", "chown", "-R", "0:0", str(root)], check=True)
     makefs = _freebsd_makefs(work)
     if makefs is None:
         raise SystemExit(
@@ -609,8 +612,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
                          % work)
     raw = work / "freebsd.raw"
-    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
-         str(raw), str(root)], step="makefs (UFS2)")
+    # tree 已 chown 0:0，非 root makefs 读不了 root 的 0700 目录 → makefs 用 sudo；raw 再 chown 回。
+    subprocess.run(["sudo", makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES,
+                    "-o", "version=2", str(raw), str(root)], check=True)
+    subprocess.run(["sudo", "chown", "%d:%d" % (os.getuid(), os.getgid()), str(raw)], check=True)
     _check_ufs2_superblock(raw)
     seedboot.sparse_ufs_disk(raw, final_gib=DISK_GIB)
     say("compressing %s -> .zst" % raw.name)
