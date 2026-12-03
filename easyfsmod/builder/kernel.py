@@ -24,17 +24,25 @@ Three days of arch and ubuntu failures traced to those two sentences. A kernel b
 postinst: it is one file, and every reason to run a package manager inside a chroot disappears with
 it.
 
-= THE CONFIG IS OURS, NOT FIRECRACKER'S ================================================
+= THE CONFIG IS OURS, VENDORED =========================================================
 
-An earlier version fetched Firecracker's `microvm-kernel-ci-x86_64-6.18.config` from GitHub at build
-time. That is a third-party dependency this repository does not need: it ties our appliance kernel to
-another project's choices, and a change on their `main` could silently change our boot. So the base
-is now `make defconfig` (the kernel SOURCE's own x86_64 default - nothing external), and OUR fragment
-below forces on exactly what easyfsmod's appliances need, all `=y` (built in, no initramfs).
+Two wrong versions came before this one:
 
-A bzImage built this way mounts its root filesystem and both /dev block devices directly, with the
-same virtio/ext4/btrfs/xfs/devtmpfs the appliance uses - and the config is reproducible from a pinned
-kernel tarball alone.
+  1. fetch Firecracker's config from GitHub at build time - a third-party dependency that ties our
+     boot to another project's `main` and can drift silently.
+  2. `make defconfig` - the kernel's own x86_64 default, which enables HARDWARE A VM CANNOT HAVE
+     (USB, SCSI, physical NICs, sound, HID, dozens of arch quirks). Bigger and slower to build, and
+     none of it is reachable from `-machine microvm`.
+
+THE CONFIG IS NOW A FILE IN THIS REPOSITORY: `linux-appliance.config`, vendored ONCE from
+Firecracker's virtio-only microvm config (a minimal, ZERO-MODULE, virtio + ext4 baseline that boots
+under `-machine microvm`), and never fetched again. It is committed, diffable, and reproducible from
+the pinned kernel tarball + this file alone - no network, no other repo.
+
+ON TOP of it goes a small APPLIANCE fragment: the filesystems and partition tables easyfsmod needs to
+edit TARGET disks (btrfs/xfs/vfat, GPT+MBR). NOTE WHAT IS *NOT* ADDED: no DRM/GPU/framebuffer - an
+easyfsmod appliance is HEADLESS (`-display none`, console is ttyS0), so a virtio-gpu is pure waste.
+That is the difference between this kernel and a desktop microvm's.
 """
 from __future__ import annotations
 
@@ -77,77 +85,36 @@ SOURCE_URL = "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-%s.tar.xz" % VE
 # measures 0.7231 by `mean_brightness` - the exact number MEASURED on every one of arch's
 # twenty-five desktops before `depmod` was fixed.
 #
-# SO THIS FRAGMENT IS COMPLETE, NOT A DELTA ON TOP OF SOMEONE ELSE'S CONFIG. The base is `make
-# defconfig` (the kernel source's own x86_64 default - nothing external), and this fragment turns on
-# EXACTLY what an easyfsmod appliance needs, all `=y` (built in, so no initramfs and the kernel
-# mounts its own root and its /dev/vdb target directly).
+# ON TOP OF THE VENDORED BASELINE, THIS SMALL FRAGMENT ADDS EXACTLY WHAT AN APPLIANCE EDITS. The base
+# (`linux-appliance.config`) already has virtio, serial, ext4, xfs, devtmpfs+devtmpfs_mount, tmpfs,
+# proc/sysfs, inet, loop, ACPI, IO-APIC - everything to boot and reach the agent. What it does NOT
+# have (Firecracker only ever booted an ext4 root) is the extra filesystems and partition tables an
+# easyfsmod appliance needs to touch a TARGET disk. `merge_config.sh` merges, `olddefconfig` resolves.
 #
-# `merge_config.sh` is the kernel's own tool: it merges this fragment over the defconfig base and
-# resolves conflicts, then `olddefconfig` fills any option 7.3 renamed or added. The whole config is
-# therefore reproducible from the pinned kernel tarball + this file - no firecracker, no microvm.
+# NO DRM/GPU/FB HERE ON PURPOSE: an easyfsmod appliance is HEADLESS (`-display none`, console=ttyS0).
 KERNEL_FRAGMENT = """\
-# = 串口控制台（qemu -serial → ttyS0；没有它启动无任何输出）==================================
-CONFIG_SERIAL_8250=y
-CONFIG_SERIAL_8250_CONSOLE=y
-CONFIG_TTY=y
-CONFIG_VT=y
-CONFIG_UNIX98_PTYS=y
-# = virtio：microvm 的盘/网/GPU 都挂在 virtio-mmio（-machine microvm, pcie=off）=============
-CONFIG_VIRTIO=y
-CONFIG_VIRTIO_MMIO=y
-CONFIG_VIRTIO_BLK=y
-CONFIG_VIRTIO_NET=y
-CONFIG_VIRTIO_PCI=y
-CONFIG_VIRTIO_BALLOON=y
-# = 块层 + 分区表（GPT/MBR），分区盘支持在内核侧必须 =====================================
-CONFIG_BLOCK=y
-CONFIG_BLK_DEV=y
-CONFIG_PARTITION_ADVANCED=y
-CONFIG_EFI_PARTITION=y
-CONFIG_MSDOS_PARTITION=y
-CONFIG_BLK_DEV_LOOP=y
-# = devtmpfs：内核自动在 /dev 建块设备（含分区）节点，无需 udev/mdev =======================
-CONFIG_DEVTMPFS=y
-CONFIG_DEVTMPFS_MOUNT=y
-CONFIG_TMPFS=y
-# = 文件系统：appliance 要 mkfs/mount 目标盘（ext4/btrfs/xfs），全部内建 ==================
-CONFIG_EXT4_FS=y
-CONFIG_EXT4_FS_POSIX_ACL=y
+# = 目标盘文件系统（appliance 要 mkfs/mount 这些盘）=====================================
 CONFIG_BTRFS_FS=y
 CONFIG_BTRFS_FS_POSIX_ACL=y
 CONFIG_XFS_FS=y
 CONFIG_XFS_POSIX_ACL=y
-# Windows 盘与只读镜像，也让 appliance 能挂（future-proof，成本几 MB）：
 CONFIG_VFAT_FS=y
 CONFIG_FAT_FS=y
 CONFIG_EXFAT_FS=y
 CONFIG_NTFS3_FS=y
 CONFIG_ISO9660_FS=y
 CONFIG_UDF_FS=y
-# = 显示：desktop microvm 的控制台就是 virtio-gpu 的扫描输出（无它则黑屏）==================
-CONFIG_DRM=y
-CONFIG_DRM_VIRTIO_GPU=y
-CONFIG_FB=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
-CONFIG_DRM_FBDEV_EMULATION=y
-# = 基础：EFI stub / 文件描述符 / 网络栈 ==================================================
-CONFIG_BLK_DEV_INITRD=y
-CONFIG_EFI=y
-CONFIG_INET=y
-CONFIG_PROC_FS=y
-CONFIG_SYSFS=y
-CONFIG_DEVTMPFS=y
+# = 分区表：编辑带 GPT/MBR 分区表的整盘（vdb1 EFI + vdb2 根）==========================
+CONFIG_PARTITION_ADVANCED=y
+CONFIG_EFI_PARTITION=y
+CONFIG_MSDOS_PARTITION=y
 """
 
 REQUIRED = [
     "CONFIG_VIRTIO_BLK=y",
     "CONFIG_VIRTIO_NET=y",
     "CONFIG_VIRTIO_MMIO=y",
-    "CONFIG_VIRTIO_PCI=y",
-    # `DRM_VIRTIO_GPU`, NOT `VIRTIO_GPU`: the option was renamed in the DRM rework and 7.3 has no
-    # `CONFIG_VIRTIO_GPU` at all. MEASURED on the built .config: `CONFIG_DRM_VIRTIO_GPU=y` and
-    # `CONFIG_DRM_VIRTIO_GPU_KMS=y` are both set, which is the driver.
-    "CONFIG_DRM_VIRTIO_GPU=y",
+    # appliance 是 headless（-display none），不需要 DRM/GPU——只列有效需要的驱动。
     "CONFIG_EXT4_FS=y",
     "CONFIG_BTRFS_FS=y",
     "CONFIG_XFS_FS=y",
@@ -159,14 +126,12 @@ REQUIRED = [
     "CONFIG_SERIAL_8250_CONSOLE=y",
     "CONFIG_DEVTMPFS=y",
     # 自动把 devtmpfs 挂到 /dev：内核识别到的每个块设备（含分区）都由内核自动建节点，无需 udev/mdev。
-    # MEASURED：只 DEVTMPFS=y 不够——kernel 不会自动挂载，/dev 是空目录，运行中新建的分区 /dev/vdbN
-    # 不存在（要 mknod）。DEVTMPFS_MOUNT=y 让内核在 init 前挂 devtmpfs，分区一被内核 scan 就出现节点。
     "CONFIG_DEVTMPFS_MOUNT=y",
     # 分区盘支持在内核侧必须：GPT(EFI) 与 MBR 分区表解析都内建，qemu 挂的分区盘才能被认。
     "CONFIG_EFI_PARTITION=y",
     "CONFIG_MSDOS_PARTITION=y",
-    "CONFIG_BLK_DEV_INITRD=y",
 ]
+# 注意：基线是零模块（=m:0），initramfs 不参与挂根；这里不再强制 BLK_DEV_INITRD。
 
 
 def say(msg: str) -> None:
@@ -231,18 +196,22 @@ def main() -> int:
     # checked by `check_config` rather than silently starting over.
     config = tree / ".config"
     if not config.exists():
-        # BASE = the kernel source's OWN x86_64 default. NOTHING external is downloaded: no
-        # firecracker config, no microvm repo. `make defconfig` is reproducible from the tarball alone.
-        run(["make", "defconfig"], cwd=tree, step="make defconfig")
-        say("config: kernel source defconfig base for %s (no external config)" % VERSION)
-        # THEN OUR COMPLETE FRAGMENT ON TOP: every virtio / fs / partition / devtmpfs option the
-        # appliance needs, all =y. `merge_config.sh` merges and resolves conflicts.
+        # BASE = the vendored `linux-appliance.config` IN THIS REPOSITORY (a virtio-only, zero-module
+        # microvm baseline). NOT `defconfig` (too many drivers a VM can't have) and NOT a network fetch
+        # (drift). It is a committed file: diffable and reproducible from the tarball + this repo alone.
+        base = pathlib.Path(__file__).resolve().parent / "linux-appliance.config"
+        if not base.exists():
+            raise SystemExit("missing vendored config %s" % base)
+        shutil.copy2(base, config)
+        say("config: vendored linux-appliance.config (virtio microvm baseline), applied to %s" % VERSION)
+        run(["make", "olddefconfig"], cwd=tree, step="make olddefconfig")
+        # THEN the small APPLIANCE fragment (extra filesystems + GPT/MBR partition tables, no DRM).
         fragment = work / "easyfsmod.fragment"
         fragment.write_text(KERNEL_FRAGMENT)
         run(["scripts/kconfig/merge_config.sh", "-m", str(config), str(fragment)],
             cwd=tree, step="merge_config (easyfsmod appliance)")
         run(["make", "olddefconfig"], cwd=tree, step="make olddefconfig (after merge)")
-        say("config: defconfig + easyfsmod appliance fragment (virtio/fs/partition/devtmpfs)")
+        say("config: baseline + appliance fragment (btrfs/xfs/vfat, GPT+MBR; headless, no DRM)")
 
     check_config(config)
 
