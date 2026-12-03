@@ -90,13 +90,13 @@ jobs:
             libncurses-dev bc libelf-dev
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: FreeBSD toolchain（--pull 复用已发布 artifact，拿 makefs/config）
+      - name: FreeBSD toolchain（build-or-reuse：命中已发布 artifact 就复用，缺则编并发布）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
         run: |
           set -eu
-          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
       - name: FreeBSD 内核（带 ZFS，用 toolchain 编）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
@@ -141,13 +141,13 @@ jobs:
           apt-get install -y qemu-utils zstd parted e2fsprogs
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: 拉 FreeBSD toolchain（只为拿 makefs；--pull 复用已发布 artifact，不重编）
+      - name: FreeBSD toolchain（build-or-reuse：只为拿 makefs；命中复用，缺则编）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
         run: |
           set -eu
-          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
       - name: 拉 FreeBSD 内核（已发布的单文件 artifact，路径无关）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
