@@ -152,6 +152,49 @@ echo "easyfsmod: agent installed + rc.local armed" > /dev/console
         (sets_dir / f).chmod(0o755)
 
 
+def _serial_pty(work: pathlib.Path, which: str) -> tuple[str, pathlib.Path]:
+    """qemu serial over a unix socket we can read+write, so keystrokes reach the SERIAL console.
+
+    QMP `sendkey` injects into the PS/2 keyboard -> VGA console, NOT the serial console an OpenBSD
+    installer on com0 reads. So we drive input over the serial chardev directly.
+    """
+    sock = work / ("serial-%s.sock" % which)
+    try:
+        sock.unlink()
+    except FileNotFoundError:
+        pass
+    return "socket,id=ser-%s,path=%s,server=on,wait=off" % (which, sock), sock
+
+
+class SerialClient:
+    def __init__(self, sock_path: pathlib.Path):
+        import socket as _socket
+        self.s = None
+        for _ in range(240):
+            if sock_path.exists():
+                try:
+                    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                    s.connect(str(sock_path))
+                    self.s = s
+                    return
+                except OSError:
+                    pass
+            time.sleep(0.5)
+        raise SystemExit("openbsd: serial socket %s never connected" % sock_path)
+
+    def write(self, text: str) -> None:
+        self.s.sendall(text.encode())
+
+    def type(self, text: str) -> None:
+        for ch in text:
+            self.write(ch)
+            time.sleep(0.05)
+
+    def enter(self) -> None:
+        self.write("\r")
+        time.sleep(0.2)
+
+
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -210,7 +253,7 @@ def _ovmf(work: pathlib.Path) -> tuple[str, str]:
 
 
 def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path) -> None:
-    """Boot install image + blank target; autoinstall writes the system; power off when it reboots."""
+    """Boot install image + blank target; autoinstall writes the system; qemu exits on reboot."""
     code, vsrc = _ovmf(work)
     import shutil
     v1 = work / "OVMF_VARS.p1.fd"
@@ -220,15 +263,14 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
         qmp.unlink()
     except FileNotFoundError:
         pass
-    host_port = _free_port()
-    console = work / "install-console.log"
+    serial_arg, serial_sock = _serial_pty(work, "p1")
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=%s,vmport=off" % accel,
         "-cpu", os.environ.get("EASYFSMOD_CPU", "host"),
         "-smp", "2", "-m", "2048",
-        "-serial", "file:%s" % console, "-display", "none",
+        "-serial", serial_arg, "-display", "none",
         "-qmp", "unix:%s,server=on,wait=off" % qmp,
         "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
         "-drive", "if=pflash,format=raw,file=%s" % v1,
@@ -238,56 +280,71 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
         "-device", "virtio-blk-pci,drive=target,bootindex=1",
         "-netdev", "user,id=net0,hostname=%s" % hostname_of(),
         "-device", "virtio-net-pci,netdev=net0",
-        "-no-reboot",   # on OpenBSD's post-install reboot, EXIT qemu (disk is written) instead of
-                        # rebooting back into the install CD and looping.
+        "-no-reboot",   # on OpenBSD's post-install reboot, EXIT qemu (disk written) - no CD loop
     ]
-    say("PHASE1: install image + blank target")
-    log = open(console, "wb")
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    say("PHASE1: install image + blank target (serial-driven)")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    buf = []
     try:
-        f = _qmp_connect(qmp)
-        # OpenBSD autoinstall auto-starts after 5s at the prompt; still send A + Enter to be certain.
-        _wait_console(console, ["(A)utoinstall", "utoinstall"], 600)
-        _qmp_hmp(f, "sendkey a")
-        time.sleep(1)
-        _qmp_hmp(f, "sendkey ret")
-        # With -no-reboot, qemu exits when autoinstall reboots after a successful install. Wait for exit.
+        ser = SerialClient(serial_sock)
+        # collect serial output in a thread so we can expect while writing
+        import threading
+        def pump():
+            ser.s.settimeout(1.0)
+            while True:
+                try:
+                    data = ser.s.recv(4096)
+                    if not data:
+                        break
+                    buf.append(data.decode("latin-1"))
+                except Exception:  # noqa: BLE001
+                    if proc.poll() is not None:
+                        break
+        threading.Thread(target=pump, daemon=True).start()
+
+        def text_so_far():
+            return "".join(buf)
+
+        # wait for the install prompt, then answer A + Enter OVER THE SERIAL CONSOLE.
+        _wait_serial(text_so_far, ["utoinstall"], 600)
+        ser.write("A"); ser.enter()
+        say("PHASE1: sent A + Enter over serial")
         deadline = time.time() + 2400
         while time.time() < deadline:
             if proc.poll() is not None:
-                say("PHASE1: qemu exited (install finished & rebooted, -no-reboot)")
+                say("PHASE1: qemu exited (install done, -no-reboot)")
                 break
             time.sleep(3)
         else:
-            raise SystemExit("openbsd: phase1 install did not finish in 2400s\n%s"
-                             % console.read_text(errors="replace")[-4000:])
-        txt = console.read_text(errors="replace")
-        if "CONGRATULATIONS" not in txt and "install" not in txt.lower():
-            raise SystemExit("openbsd: phase1 ended without a success marker\n%s" % txt[-4000:])
+            say("PHASE1 console tail:\n" + text_so_far()[-5000:])
+            raise SystemExit("openbsd: phase1 install did not finish in 2400s")
+        all_txt = text_so_far()
+        (work / "install-console.log").write_text(all_txt)
+        if "CONGRATULATIONS" not in all_txt and "install" not in all_txt.lower():
+            raise SystemExit("openbsd: phase1 no success marker\n%s" % all_txt[-4000:])
     finally:
         try:
             if proc.poll() is None:
                 proc.terminate()
         except Exception:  # noqa: BLE001
             pass
-        log.close()
 
 
 def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
-    """Boot ONLY the installed disk; its /etc/rc.local starts the agent; wait for /healthz."""
+    """Boot ONLY the installed disk; log in over serial; install + arm the agent; verify /healthz."""
     code, vsrc = _ovmf(work)
     import shutil
     v2 = work / "OVMF_VARS.p2.fd"
     shutil.copy2(vsrc, v2)
     host_port = _free_port()
-    console = work / "boot-console.log"
+    serial_arg, serial_sock = _serial_pty(work, "p2")
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=%s,vmport=off" % accel,
         "-cpu", os.environ.get("EASYFSMOD_CPU", "host"),
         "-smp", "2", "-m", "2048",
-        "-serial", "file:%s" % console, "-display", "none",
+        "-serial", serial_arg, "-display", "none",
         "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
         "-drive", "if=pflash,format=raw,file=%s" % v2,
         "-drive", "file=%s,if=none,format=raw,id=target" % target,
@@ -296,21 +353,31 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
                    % (hostname_of(), host_port, AGENT_PORT),
         "-device", "virtio-net-pci,netdev=net0",
     ]
-    say("PHASE2: boot installed disk, log in, install agent")
-    log = open(console, "wb")
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    say("PHASE2: boot installed disk, log in over serial, install agent")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    buf = []
     try:
-        f = _qmp_connect(qmp)
-        # wait for the login prompt on the console
-        _wait_console(console, ["login:"], 600)
-        # log in as root
-        _type(f, "root")
-        _qmp_hmp(f, "sendkey ret")
-        _wait_console(console, ["Password:"], 120)
-        _type(f, root_pw_for())
-        _qmp_hmp(f, "sendkey ret")
+        ser = SerialClient(serial_sock)
+        import threading
+        def pump():
+            ser.s.settimeout(1.0)
+            while True:
+                try:
+                    data = ser.s.recv(4096)
+                    if not data:
+                        break
+                    buf.append(data.decode("latin-1"))
+                except Exception:  # noqa: BLE001
+                    if proc.poll() is not None:
+                        break
+        threading.Thread(target=pump, daemon=True).start()
+        text_so_far = lambda: "".join(buf)
+
+        _wait_serial(text_so_far, ["login:"], 600)
+        ser.write("root"); ser.enter()
+        _wait_serial(text_so_far, ["Password:"], 120)
+        ser.write(root_pw_for()); ser.enter()
         time.sleep(3)
-        # install the agent: fetch from 10.0.2.2, place it, arm /etc/rc.local, run it now.
         cmds = [
             "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
             "chmod 0755 {a}".format(a=AGENT_INSTALL),
@@ -321,10 +388,8 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
                 p=AGENT_PORT, a=AGENT_INSTALL),
         ]
         for c in cmds:
-            _type(f, c)
-            _qmp_hmp(f, "sendkey ret")
+            ser.type(c); ser.enter()
             time.sleep(2)
-        # wait for the agent to answer
         deadline = time.time() + 300
         while time.time() < deadline:
             if _agent_up(host_port):
@@ -332,8 +397,7 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
                 break
             time.sleep(3)
         else:
-            raise SystemExit("openbsd: agent never answered in phase2\n%s"
-                             % console.read_text(errors='replace')[-4000:])
+            raise SystemExit("openbsd: agent never answered in phase2\n%s" % text_so_far()[-4000:])
         try:
             import urllib.request
             urllib.request.urlopen("http://127.0.0.1:%d/shutdown" % host_port, data=b"", timeout=10)
@@ -349,18 +413,18 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
                 proc.terminate()
         except Exception:  # noqa: BLE001
             pass
-        log.close()
 
 
 def root_pw_for() -> str:
     return os.environ.get("EASYVM_PASSWORD", "vmpass")
 
 
-def _type(f, text: str) -> None:
-    """Type an ASCII string over QMP sendkey, one key at a time (no newline)."""
-    from ..launch import _keyname
-    for ch in text:
-        _qmp_hmp(f, "sendkey %s" % _keyname(ch))
+def _wait_serial(text_fn, needles, timeout: float) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if any(n in text_fn() for n in needles):
+            return
+        time.sleep(2)
 
 
 def hostname_of() -> str:
