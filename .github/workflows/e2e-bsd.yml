@@ -1,0 +1,97 @@
+name: e2e-bsd
+
+# 验证 FreeBSD 文件系统（ufs/ufs2/zfs）的盘：打开、mkfs、写入、读回。
+# 用已发布的 easyfsmod-freebsd-disk / -kernel（FreeBSD appliance，带 easyvm-agent + newfs/zpool/zfs）。
+#   ufs/ufs2 : newfs -U /dev/vdb → mount /dev/vdb /mnt → 写/读
+#   zfs      : zpool create tank /dev/vdb（自动挂 /tank）→ zfs create tank/data → 写/读
+# 在 KVM runner 上真起 FreeBSD appliance（qemu user-net + easyvm-agent HTTP）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["easyfsmod/**,images/**,.github/workflows/e2e-bsd.yml"]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-bsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        fs: [ufs2, zfs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 准备 freebsd appliance 盘+内核（本地）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/freebsd
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/freebsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-freebsd-disk", d/"easyfsmod-freebsd-disk.raw.zst"))
+          reg.pull("easyfsmod-freebsd-kernel", d/"kernel")
+          target=d/"easyfsmod-freebsd.raw"
+          with open(got,"rb") as f: magic=f.read(4)
+          if magic==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got!=target: got.rename(target)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 端到端 ${{ matrix.fs }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FS: ${{ matrix.fs }}
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          fs = os.environ["FS"]
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+
+          if fs == "zfs":
+              # zpool create tank /dev/vdb 自动挂 /tank；用 run 操作（mount() 对裸池无意义）
+              with Editor("/tmp/e", fs="zfs") as ed:
+                  ed.open(target).mkfs()          # zpool create -f tank /dev/vdb
+                  code,out = ed.run("zfs create tank/data")
+                  assert code==0, out
+                  code,out = ed.run("echo EASYFSMOD-ZFS-OK > /tank/data/hello.txt; cat /tank/data/hello.txt")
+                  assert code==0 and "EASYFSMOD-ZFS-OK" in out, out
+                  ed.close("/tmp/e/out.qcow2", format="qcow2")
+              print("zfs PASSED")
+          else:
+              # ufs/ufs2: newfs -U → mount → 写/读 → raw 往返
+              with Editor("/tmp/e", fs=fs) as ed:
+                  ed.open(target).mkfs()
+                  ed.mount()
+                  ed.write("/hello.txt", f"EASYFSMOD-{fs}-OK")
+                  got = ed.read("/hello.txt").decode()
+                  assert got == f"EASYFSMOD-{fs}-OK", got
+                  ed.umount()
+                  ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+              with Editor("/tmp/e", fs=fs) as ed:
+                  ed.open("/tmp/e/out.raw", format="raw").mount()
+                  got = ed.read("/hello.txt").decode()
+                  ed.umount()
+              assert got == f"EASYFSMOD-{fs}-OK", "落盘失败: %r" % got
+              print(f"{fs} 打开/读/改/raw 往返 PASSED:", got)
+          PY
