@@ -193,24 +193,32 @@ class Editor:
         """枚举目标盘（self._device）上真实存在的分区设备。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
         base = self._device
         if self._appliance_name == "freebsd":
-            # FreeBSD GPT 分区：/dev/vtbd1p1, p2 ...（GEOM 会自动建节点；只返回存在的）
             cand = ["%sp%d" % (base, i) for i in range(1, 17)]
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        # 先强制内核重读分区表（磁盘可能是刚分区/刚 attach 的；不动手的话 /dev/vdbN 节点不存在，
-        # blkid 一律拿到空 → 误报“没找到分区”）。partprobe/blockdev/partx 依次尝试，失败无害。
-        self.run("partprobe %s 2>/dev/null; blockdev --rereadpt %s 2>/dev/null; "
-                 "partx -u %s 2>/dev/null; udevadm settle 2>/dev/null || true" % (base, base, base))
-        # 只返回 sysfs 里真实存在的分区（<disk>N），拼成 /dev/<disk>N。
-        st, out = self.run("for d in /sys/block/%s/%s[0-9]*; do [ -e \"$d\" ] && basename \"$d\"; done"
-                           % (disk, disk))
-        names = ["/dev/" + tok.strip() for tok in out.split() if tok.strip().startswith(disk)]
-        # 再兜一层：确认真实存在（test -e），过掉 sysfs 残留。
-        if names:
-            st2, o2 = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(names))
-            names = [t for t in o2.split() if t.startswith("/dev/")]
+        # 强制内核重读分区表并让内核/工具创建分区节点。attached 的整盘可能没自动扫分区（尤其换了大小
+        # 或刚写入 GPT 时）；partprobe/blockdev/partx/kpartx 依次尝试，成功的那个即可。
+        self.run(
+            "udevadm settle 2>/dev/null; "
+            "partprobe %s 2>/dev/null; "
+            "blockdev --rereadpt %s 2>/dev/null; "
+            "partx -u %s 2>/dev/null; "
+            "partx -a %s 2>/dev/null; "
+            "true" % (base, base, base, base))
+        # 只返回真实存在的分区：先看 /dev/<disk>N，再看 kpartx 的 /dev/mapper/<disk>NpM。
+        st, out = self.run(
+            "for d in /dev/%s[0-9]* /dev/mapper/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done"
+            % (disk, disk))
+        names = [t.strip() for t in out.split() if t.strip()]
         return sorted(set(names), key=lambda s: (len(s), s))
+
+    def _partition_diagnostics(self) -> str:
+        st, out = self.run("echo '--- /proc/partitions ---'; cat /proc/partitions; "
+                           "echo '--- ls /dev/%s* ---'; ls -l /dev/%s* 2>&1; "
+                           "echo '--- ls /dev/mapper ---'; ls -l /dev/mapper 2>&1"
+                           % (self._device.lstrip('/dev/'), self._device.lstrip('/dev/')))
+        return out[-1500:]
 
     def _blkid_type(self, dev: str) -> str | None:
         st, out = self.run("blkid -o value -s TYPE %s 2>/dev/null" % dev)
@@ -244,8 +252,8 @@ class Editor:
         if not candidates:
             raise SystemExit(
                 "easyfsmod: partition='auto' 但 %s 上没找到 %s 分区（发现的分区: %s）。"
-                "用 partition=<N> 显式指定，或 partition=None 挂整盘。"
-                % (self._device, fstype, devs))
+                "用 partition=<N> 显式指定，或 partition=None 挂整盘。\n%s"
+                % (self._device, fstype, devs, self._partition_diagnostics()))
         # 多个候选（如 /boot 和 / 都是 ext4）：挑「能当根」的那个——挂上后含 etc/ 或 btrfs 有 @。
         best = candidates[0]
         for d in candidates:
