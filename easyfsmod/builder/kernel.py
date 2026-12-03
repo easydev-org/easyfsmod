@@ -100,6 +100,13 @@ CONFIG_DRM_VIRTIO_GPU=y
 CONFIG_FB=y
 CONFIG_FRAMEBUFFER_CONSOLE=y
 CONFIG_DRM_FBDEV_EMULATION=y
+# = 文件系统：appliance 要能挂载目标盘，所以 btrfs/xfs 必须内建 ======================
+# 极简 microvm 内核原本只有 ext4；但 easyfsmod 的 debian appliance 要 mount btrfs/xfs 目标盘，
+# 没有这两个文件系统，mkfs 出来的盘挂不上（Operation not supported）。全部 =y 内建（=m:0 不变）。
+CONFIG_BTRFS_FS=y
+CONFIG_BTRFS_FS_POSIX_ACL=y
+CONFIG_XFS_FS=y
+CONFIG_EXT4_FS=y
 """
 
 REQUIRED = [
@@ -112,6 +119,8 @@ REQUIRED = [
     # `CONFIG_DRM_VIRTIO_GPU_KMS=y` are both set, which is the driver.
     "CONFIG_DRM_VIRTIO_GPU=y",
     "CONFIG_EXT4_FS=y",
+    "CONFIG_BTRFS_FS=y",
+    "CONFIG_XFS_FS=y",
     "CONFIG_SERIAL_8250=y",
     "CONFIG_SERIAL_8250_CONSOLE=y",
     "CONFIG_DEVTMPFS=y",

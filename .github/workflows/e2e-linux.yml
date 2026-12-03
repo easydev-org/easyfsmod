@@ -1,0 +1,70 @@
+name: e2e-linux
+
+# 只验证 Linux 文件系统（ext4 / btrfs / xfs）的 raw/qcow2 盘：打开、mkfs、挂载、读、改、二次启动读回。
+# 用已发布到 ghcr 的 easyfsmod-debian-disk / -kernel（Linux appliance，带 easyvm-agent）。
+# 每个 fs：新建 qcow2 → mkfs → mount → 写文件 → ls 验证 → umount → 转 raw（稀疏）→ 二次启动读回。
+# 在 KVM runner 上真起 appliance（qemu user-net + easyvm-agent HTTP）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["easyfsmod/**", "images/**", ".github/workflows/e2e-linux.yml"]
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, btrfs, xfs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 端到端 ${{ matrix.fs }}（打开/mkfs/读/改/二次启动读回）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FS: ${{ matrix.fs }}
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          fs = os.environ["FS"]
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img", "create", "-f", "qcow2", target, "512M"], check=True)
+
+          # 第一次：mkfs + 挂载 + 写文件 + ls 验证
+          with Editor("/tmp/e", fs=fs) as ed:
+              ed.open(target).mkfs()
+              ed.mount()
+              ed.write("/hello.txt", f"EASYFSMOD-{fs}-OK")
+              ed.write("/dir/nested.txt", "nested")
+              names = ed.ls("/")
+              assert "hello.txt" in names, "ls 未列出 hello.txt: %r" % names
+              assert ed.read("/hello.txt").decode() == f"EASYFSMOD-{fs}-OK"
+              ed.umount()
+              ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+
+          # 第二次：从 raw 重新启动，读回文件，证明落盘 + raw 可打开
+          with Editor("/tmp/e", fs=fs) as ed:
+              ed.open("/tmp/e/out.raw", format="raw").mount()
+              got = ed.read("/hello.txt").decode()
+              got2 = ed.read("/dir/nested.txt").decode()
+              ed.umount()
+          assert got == f"EASYFSMOD-{fs}-OK", "落盘失败: %r" % got
+          assert got2 == "nested", "嵌套文件失败: %r" % got2
+          print(f"{fs}: 打开/读/改/raw 往返 全部 PASSED:", got)
+          PY

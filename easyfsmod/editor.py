@@ -113,11 +113,31 @@ class Editor:
     # ------------------------------------------------------------------ filesystem
 
     def mkfs(self, *, label: str | None = None, extra: str = "") -> "Editor":
-        """Make the target filesystem on /dev/vdb, using the appliance's tools for `self.fs`."""
+        """Make the target filesystem on /dev/vdb, using the appliance's tools for `self.fs`.
+
+        = 工具在 guest 里按需装（造镜像只写 agent，不预装 fs 工具） ========================
+        debian appliance 只保证 easyvm-agent 在跑；mkfs.btrfs/mkfs.xfs 需要 btrfs-progs/xfsprogs，
+        ext4 的 mkfs.ext4 来自 base 的 e2fsprogs。第一次用某 fs 时在 guest 里 apt 装上（镜像有
+        user-net 即可），幂等：已存在就跳过。
+        """
+        self._ensure_mkfs_tool()
         from .appliance import mkfs_command
         line = mkfs_command(self.fs, "/dev/vdb", label=label, extra=extra)
         self._must(line, "mkfs(%s)" % self.fs, timeout=2 * 60 * 60)
         return self
+
+    def _ensure_mkfs_tool(self) -> None:
+        """确保 guest 里有该 fs 的 mkfs 工具（debian：apt 装 btrfs-progs/xfsprogs；ext4 自带）。"""
+        need = {"ext4": None, "btrfs": "btrfs-progs", "xfs": "xfsprogs",
+                "ufs": None, "ufs2": None, "zfs": None}.get(self.fs)
+        if not need:
+            return  # ext4 用 base 的 e2fsprogs；bsd 的 newfs/zpool 在 base
+        # 幂等：命令存在就不装；debian 系才有 apt。
+        self._must("command -v mkfs.%s >/dev/null 2>&1 || "
+                   "(export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
+                   "apt-get install -y --no-install-recommends %s)"
+                   % (self.fs, need),
+                   "确保 mkfs.%s 工具" % self.fs, timeout=15 * 60)
 
     def mount(self) -> "Editor":
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
