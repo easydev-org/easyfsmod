@@ -72,16 +72,16 @@ def _free_port() -> int:
 
 
 def _install_conf(server: str, hostname: str, root_pw: str) -> str:
-    """autoinstall(8) response file. Sets come from the INSTALL CD (it is full media); the HTTP server
-    only serves this response file. The agent is installed in phase 2 over the console."""
+    """autoinstall(8) response file. install79.img is a bootable DISK (sd0); the blank target to
+    install onto is sd1. Sets are on the install image itself (Location of sets = disk)."""
     return """System hostname = {host}
 Password for root = {pw}
 Change the default console to com0 = yes
 Setup a user = no
-Which disk is the root disk = sd0
+Which disk is the root disk = sd1
 Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = whole
 Use the default label (Y/n) = yes
-Location of sets = cd0
+Location of sets = disk
 Set name(s) = done
 """.format(host=hostname, pw=root_pw)
 
@@ -274,8 +274,11 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
         "-qmp", "unix:%s,server=on,wait=off" % qmp,
         "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
         "-drive", "if=pflash,format=raw,file=%s" % v1,
-        "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=inst" % img,
-        "-device", "ide-cd,drive=inst,bootindex=0",
+        # install79.img is a DISK image (EFI partition + OpenBSD), NOT a CD. Attach it as a disk so
+        # the UEFI firmware boots its EFI partition. (As ide-cd, OVMF said "QEMU DVD-ROM Not Found"
+        # and dropped to the UEFI Shell.)
+        "-drive", "file=%s,if=none,format=raw,readonly=on,id=inst" % img,
+        "-device", "virtio-blk-pci,drive=inst,bootindex=0",
         "-drive", "file=%s,if=none,format=raw,id=target" % target,
         "-device", "virtio-blk-pci,drive=target,bootindex=1",
         "-netdev", "user,id=net0,hostname=%s" % hostname_of(),
