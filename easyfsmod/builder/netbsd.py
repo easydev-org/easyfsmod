@@ -24,7 +24,7 @@ import subprocess
 
 PREFIX = "netbsd"
 VERSION = os.environ.get("NETBSD_VERSION", "11.1")
-MIRROR = os.environ.get("NETBSD_MIRROR", "https://cdn.netbsd.org/pub/NetBSD")
+MIRROR = os.environ.get("NETBSD_MIRROR", "https://ftp.netbsd.org/pub/NetBSD")
 
 # base first, then etc: base carries /sbin/init and most of /etc; the etc set completes it.
 SETS = ["base", "etc"]
@@ -181,7 +181,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     root.mkdir(parents=True, exist_ok=True)
 
     if not (root / "sbin/init").exists():
-        base = "%s/NetBSD-%s" % (MIRROR, VERSION)
+        base = "%s/NetBSD-%s/amd64/binary" % (MIRROR, VERSION)
         for name in SETS:
             tar = fetch("%s/sets/%s.tar.xz" % (base, name), work / (name + ".tar.xz"))
             say("unpacking %s" % tar.name)
