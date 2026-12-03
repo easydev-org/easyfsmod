@@ -1,4 +1,4 @@
-"""easyeditfs.launch — boot an appliance microvm with the target disk attached, over qemu user-net.
+"""easyfsmod.launch — boot an appliance microvm with the target disk attached, over qemu user-net.
 
 This is the HOST side. It runs qemu DIRECTLY (no daemon): the appliance kernel on `-kernel`, the
 appliance disk on /dev/vda, the TARGET disk on /dev/vdb, and a qemu USER-MODE network that forwards a
@@ -9,7 +9,7 @@ WHY qemu USER-NET, NOT A TAP: user-net needs no root, no dnsmasq, no iptables an
 qemu gives the guest 10.0.2.15 and forwards `hostfwd=tcp:127.0.0.1:PORT-:<agentport>`. The forward
 binds 127.0.0.1, so only this process reaches the agent; a token is defence in depth.
 
-WHY DIRECT qemu, NOT A DAEMON: easyeditfs is a library whose lifetime is one `with Editor(...)` - it
+WHY DIRECT qemu, NOT A DAEMON: easyfsmod is a library whose lifetime is one `with Editor(...)` - it
 starts and stops its own machine, like libguestfs starts its own appliance. The appliance is a child
 process and `stop()` reaps it.
 """
@@ -61,7 +61,7 @@ class Appliance:
     def argv(self) -> list[str]:
         for p in (self.kernel, self.appliance_disk, self.target):
             if not p.exists():
-                raise SystemExit("easyeditfs: missing %s" % p)
+                raise SystemExit("easyfsmod: missing %s" % p)
         self.host_port = _free_port()
         return [
             "qemu-system-x86_64",
@@ -94,13 +94,13 @@ class Appliance:
         deadline = time.time() + agent_timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                raise SystemExit("easyeditfs: qemu exited early (%d).\n%s"
+                raise SystemExit("easyfsmod: qemu exited early (%d).\n%s"
                                  % (self.proc.returncode, self._console_tail()))
             if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
                 return self
             time.sleep(2)
         self.stop()
-        raise SystemExit("easyeditfs: agent never answered on :%d (%.0fs).\n%s"
+        raise SystemExit("easyfsmod: agent never answered on :%d (%.0fs).\n%s"
                          % (self.host_port, agent_timeout, self._console_tail()))
 
     def agent(self):

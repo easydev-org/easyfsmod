@@ -1,4 +1,4 @@
-"""easyeditfs.agent — a small HTTP client for easyvm-agent running inside the appliance guest.
+"""easyfsmod.agent — a small HTTP client for easyvm-agent running inside the appliance guest.
 
 The appliance boots `easyvm-agent` (a static Go binary, easydev-org/easyvm-agent) which listens on a
 guest port that qemu's user-mode network forwards to a host-local port. This module is the HOST end:

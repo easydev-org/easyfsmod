@@ -1,6 +1,6 @@
-"""easyeditfs.editor — the host-side SDK: open a disk image, edit its filesystem, write it back.
+"""easyfsmod.editor — the host-side SDK: open a disk image, edit its filesystem, write it back.
 
-    from easyeditfs import Editor
+    from easyfsmod import Editor
 
     with Editor(work="/tmp/edit", fs="ext4",
                 kernel=".../vmlinuz", appliance_disk=".../debian.raw") as ed:
@@ -20,7 +20,7 @@ is `sh -c 'chroot /mnt ...'`. The appliance's own kernel and its own tools do th
 ext4/btrfs/xfs are edited by a Linux appliance and UFS2/ZFS by a FreeBSD one - never reimplemented on
 the host.
 
-WHY `fs` CHOOSES THE APPLIANCE: see `easyeditfs.appliance`. `mkfs()` here is `appliance.mkfs(fs)`; a
+WHY `fs` CHOOSES THE APPLIANCE: see `easyfsmod.appliance`. `mkfs()` here is `appliance.mkfs(fs)`; a
 Linux appliance answers ext4/btrfs/xfs, a FreeBSD appliance answers ufs/ufs2/zfs, and asking the wrong
 one is a clear error, not a silent wrong filesystem.
 """
@@ -71,16 +71,16 @@ class Editor:
     def open(self, source: pathlib.Path | str, *, format: str = "qcow2") -> "Editor":
         """Attach the disk to EDIT as /dev/vdb. Booting happens on `with`/`start()`."""
         if format not in ("qcow2", "raw", "vmdk", "vdi"):
-            raise SystemExit("easyeditfs: unsupported source format %r" % format)
+            raise SystemExit("easyfsmod: unsupported source format %r" % format)
         self.target = pathlib.Path(source)
         self.target_fmt = format
         if not self.target.exists():
-            raise SystemExit("easyeditfs: no source disk at %s" % self.target)
+            raise SystemExit("easyfsmod: no source disk at %s" % self.target)
         return self
 
     def start(self) -> "Editor":
         if self.target is None:
-            raise SystemExit("easyeditfs: call open(<disk>) before start()")
+            raise SystemExit("easyfsmod: call open(<disk>) before start()")
         self.app = Appliance(self.work, kernel=self._kernel, appliance_disk=self._appliance_disk,
                              target=self.target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
@@ -94,13 +94,13 @@ class Editor:
     def run(self, line: str, *, timeout: float = 30 * 60) -> "tuple[int, str]":
         """Run a shell line in the APPLIANCE (not the target). Returns (status, output)."""
         if self.agent is None:
-            raise SystemExit("easyeditfs: start() first")
+            raise SystemExit("easyfsmod: start() first")
         return self.agent.exec(line, timeout=timeout)
 
     def _must(self, line: str, what: str, *, timeout: float = 30 * 60) -> str:
         status, out = self.run(line, timeout=timeout)
         if status != 0:
-            raise SystemExit("easyeditfs: %s failed (%d): %s\n%s" % (what, status, line, out[-2000:]))
+            raise SystemExit("easyfsmod: %s failed (%d): %s\n%s" % (what, status, line, out[-2000:]))
         return out
 
     # ------------------------------------------------------------------ filesystem
@@ -180,7 +180,7 @@ class Editor:
                 self.app = None
         out = pathlib.Path(output)
         if format not in ("raw", "qcow2"):
-            raise SystemExit("easyeditfs: output format must be raw or qcow2, got %r" % format)
+            raise SystemExit("easyfsmod: output format must be raw or qcow2, got %r" % format)
         if format == "raw":
             tmp = out.with_suffix(out.suffix + ".tmp")
             conv = ["qemu-img", "convert", "-f", self.target_fmt, "-O", "raw"]

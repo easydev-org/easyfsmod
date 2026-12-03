@@ -1,6 +1,6 @@
-"""easyeditfs — edit a disk image's filesystem from the host, by driving an appliance's easyvm-agent.
+"""easyfsmod — edit a disk image's filesystem from the host, by driving an appliance's easyvm-agent.
 
-    from easyeditfs import Editor
+    from easyfsmod import Editor
     with Editor(work="/tmp/e", fs="ext4",
                 kernel=".../vmlinuz", appliance_disk=".../debian.raw") as ed:
         ed.open("disk.qcow2").mount()                # /dev/vdb already has a fs -> mount
@@ -19,7 +19,7 @@ the filesystem work, so ext4/xfs/btrfs are edited by a Debian appliance and UFS2
 
 WHAT NEEDS TO BE ON THE HOST: `qemu-system-x86_64`, `qemu-img`, and (for speed) `/dev/kvm`; TCG is a
 fallback. The appliance IMAGE supplies the fs tools and the agent; it is published to ghcr as
-`easyeditfs-debian` / `easyeditfs-freebsd` (see `easyeditfs/images.py`).
+`easyfsmod-debian` / `easyfsmod-freebsd` (see `easyfsmod/images.py`).
 """
 from .agent import Agent, AgentError
 from .launch import Appliance

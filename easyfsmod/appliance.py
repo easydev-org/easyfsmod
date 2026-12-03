@@ -1,4 +1,4 @@
-"""easyeditfs.appliance — which filesystem tools a target fs needs, and the mkfs line for it.
+"""easyfsmod.appliance — which filesystem tools a target fs needs, and the mkfs line for it.
 
 A FILESYSTEM IS MADE BY THE APPLIANCE THAT KNOWS IT, on the target block device:
 
@@ -10,8 +10,8 @@ A FILESYSTEM IS MADE BY THE APPLIANCE THAT KNOWS IT, on the target block device:
     zfs    BSD     zpool create -f tank /dev/vdb   (a pool, not a mount-on-device fs)
 
 `newfs` and `zpool` are FreeBSD's, and a Linux appliance cannot make them - which is why `fs` selects
-the appliance IMAGE, not just a command. The images (`easyeditfs/linux`, `easyeditfs/bsd`) carry
-exactly these tools; `EASYEDITFS_IMAGE` names which published image to boot.
+the appliance IMAGE, not just a command. The images (`easyfsmod/linux`, `easyfsmod/bsd`) carry
+exactly these tools; `EASYFSMOD_IMAGE` names which published image to boot.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ FAMILY = {
 def family_for(fs: str) -> str:
     f = FAMILY.get(fs.lower())
     if f is None:
-        raise SystemExit("easyeditfs: unknown fs %r; known: %s" % (fs, ", ".join(sorted(FAMILY))))
+        raise SystemExit("easyfsmod: unknown fs %r; known: %s" % (fs, ", ".join(sorted(FAMILY))))
     return f
 
 
@@ -57,4 +57,4 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # datasets under the pool; `Editor.mount()` is not meaningful for a bare pool, so a ZFS edit
         # uses `zpool`/`zfs mount` through `Editor.run`.
         return "zpool create -f%s tank %s%s" % (lab, device, x)
-    raise SystemExit("easyeditfs: no mkfs for %r" % fs)
+    raise SystemExit("easyfsmod: no mkfs for %r" % fs)

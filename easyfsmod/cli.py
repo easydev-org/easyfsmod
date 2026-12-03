@@ -1,12 +1,12 @@
-"""easyeditfs.cli — 命令行入口。
+"""easyfsmod.cli — 命令行入口。
 
     # 编辑一个已存在的 ext4 盘：挂载、列目录、写文件、读回、输出稀疏 raw
-    easyeditfs --fs ext4 --source disk.qcow2 --output out.raw \
+    easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
         --op 'ls /etc' --op 'cat /etc/hostname' \
         --put ./motd:/etc/motd
 
     # 新建一个 zfs 盘：mkfs 后挂载并放文件，输出 qcow2
-    easyeditfs --fs zfs --source blank.qcow2 --mkfs --output out.qcow2 --output-format qcow2 \
+    easyfsmod --fs zfs --source blank.qcow2 --mkfs --output out.qcow2 --output-format qcow2 \
         --op 'zfs create tank/data' --put ./data:/tank/data/x
 
 每个 --op 是 appliance guest 里的一条 shell 命令（root），通过 easyvm-agent 逐条执行、取输出、失败即停。
@@ -23,10 +23,10 @@ from .editor import Editor
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="easyeditfs",
+    ap = argparse.ArgumentParser(prog="easyfsmod",
                                  description="在 appliance microvm 里编辑磁盘镜像的文件系统")
-    ap.add_argument("--work", default=os.environ.get("EASYEDITFS_WORK",
-                                                      os.path.join(os.getcwd(), ".easyeditfs")),
+    ap.add_argument("--work", default=os.environ.get("EASYFSMOD_WORK",
+                                                      os.path.join(os.getcwd(), ".easyfsmod")),
                     help="工作目录（qemu 临时文件、镜像缓存）")
     ap.add_argument("--fs", required=True,
                     choices=["ext4", "xfs", "btrfs", "ufs", "ufs2", "zfs"],
@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
             ed.umount()
             result = ed.close(a.output, format=a.output_format, size_gib=a.size_gib, zstd=a.zstd)
     except SystemExit as e:
-        sys.stderr.write("easyeditfs: %s\n" % e)
+        sys.stderr.write("easyfsmod: %s\n" % e)
         return 1
     print(result)
     return 0

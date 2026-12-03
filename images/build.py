@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""images/build.py — 从 easyvm-microvm 的 minimal 盘造一个 easyeditfs appliance 镜像。
+"""images/build.py — 从 easyvm-microvm 的 minimal 盘造一个 easyfsmod appliance 镜像。
 
     python3 images/build.py --appliance debian  --work /work
     python3 images/build.py --appliance freebsd --work /work
@@ -9,7 +9,7 @@
      microvm-bzImage；freebsd 用 freebsd-kern.bin）。
   2. 用 qemu user-net 启动它：宿主起一个 HTTP 服务供安装脚本，guest 通过 10.0.2.2 拉取。
   3. 安装脚本在 guest 里（root）装 easyvm-agent + 文件系统工具，写开机 unit 并启用，然后关机。
-  4. 把改好的盘压成 .zst 发布（CI 里 push 到 ghcr：easyeditfs-<appliance>-disk / -kernel）。
+  4. 把改好的盘压成 .zst 发布（CI 里 push 到 ghcr：easyfsmod-<appliance>-disk / -kernel）。
 
 关键：这一步是「一次性准备 appliance」，用 user-net + HTTP 把脚本送进 guest，因为此时 guest 里还
 没有 agent（正是要装的）。安装完、agent 启用后，日常改盘就用 agent，不再需要这套。
@@ -95,7 +95,7 @@ WantedBy=multi-user.target
 UNIT
 ln -sf /usr/local/lib/systemd/system/easyvm-agent.service /usr/local/lib/systemd/system/multi-user.target.wants/easyvm-agent.service
 sync
-echo EASYEDITFS-IMAGE-READY > /dev/console
+echo EASYFSMOD-IMAGE-READY > /dev/console
 systemctl poweroff || poweroff || true
 """
     else:  # freebsd
@@ -110,7 +110,7 @@ AGENT_PORT=47590 /usr/local/bin/easyvm-agent -port 47590 >/var/log/easyvm-agent.
 RC
 chmod 0755 /etc/rc.local
 sync; sync; sync
-echo EASYEDITFS-IMAGE-READY > /dev/console
+echo EASYFSMOD-IMAGE-READY > /dev/console
 sleep 1; shutdown -p now || poweroff || true
 """
 
@@ -146,7 +146,7 @@ def main() -> int:
     spec = SPECS[a.appliance]
     token = os.environ.get("GITHUB_TOKEN", "")
 
-    raw = work / ("easyeditfs-%s.raw" % a.appliance)
+    raw = work / ("easyfsmod-%s.raw" % a.appliance)
     kernel = work / spec["kernel_name"]
     if not raw.exists():
         packed = work / (spec["disk_tag"] + ".raw.zst")
@@ -167,7 +167,7 @@ def main() -> int:
     ssh_port = 2222
     console = work / ("%s-console.log" % a.appliance)
     argv = [
-        "qemu-system-x86_64", "-machine", MACHINE.replace("kvm:tcg", os.environ.get("EASYEDITFS_ACCEL", "kvm:tcg")),
+        "qemu-system-x86_64", "-machine", MACHINE.replace("kvm:tcg", os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")),
         "-cpu", "max", "-smp", "4", "-m", "2048",
         "-serial", "file:%s" % console, "-display", "none",
         "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % raw,
@@ -218,7 +218,7 @@ def _wait_and_install(appliance: str, console: pathlib.Path, ssh_port: int, scri
            "-o", "ConnectTimeout=10", "-p", str(ssh_port),
            "-o", "PasswordAuthentication=yes"]
     # 需要 sshpass 或密钥。用 sshpass if available.
-    pw = os.environ.get("EASYEDITFS_SSH_PASS", "admin1")
+    pw = os.environ.get("EASYFSMOD_SSH_PASS", "admin1")
     cmd = ssh + ["vmuser@127.0.0.1", remote]
     if _which("sshpass"):
         cmd = ["sshpass", "-p", pw] + cmd

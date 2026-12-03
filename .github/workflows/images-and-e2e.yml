@@ -2,8 +2,8 @@ name: images-and-e2e
 
 # 两步：
 #   1. build-images：从 easyvm-microvm 的 minimal 盘启动，装 easyvm-agent + fs 工具，发布
-#      easyeditfs-debian / easyeditfs-freebsd 到 ghcr（盘 + 内核）。
-#   2. e2e：拉回镜像，用 easyeditfs 真起 appliance：
+#      easyfsmod-debian / easyfsmod-freebsd 到 ghcr（盘 + 内核）。
+#   2. e2e：拉回镜像，用 easyfsmod 真起 appliance：
 #        - 新建 ext4 盘，写文件，关机，二次启动读回，证明落盘；
 #        - 新建 zfs 池，写文件，读回（FreeBSD appliance）。
 # 宿主需要 qemu + /dev/kvm；两者都在 runner 上（GitHub ubuntu runner 默认有 KVM）。
@@ -44,9 +44,9 @@ jobs:
           import os, pathlib
           from easyvm.oci import Registry
           work=pathlib.Path("img")
-          reg=Registry("ghcr.io","easydev-org/easyeditfs",token=os.environ["GITHUB_TOKEN"])
-          reg.push([("easyeditfs-debian-disk", work/"easyeditfs-debian.raw.zst"),
-                    ("easyeditfs-debian-kernel", work/"microvm-bzImage")])
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.push([("easyfsmod-debian-disk", work/"easyfsmod-debian.raw.zst"),
+                    ("easyfsmod-debian-kernel", work/"microvm-bzImage")])
           print("pushed debian")
           PY
       - name: 构建 freebsd appliance 镜像并推 ghcr
@@ -60,9 +60,9 @@ jobs:
           import os, pathlib
           from easyvm.oci import Registry
           work=pathlib.Path("img2")
-          reg=Registry("ghcr.io","easydev-org/easyeditfs",token=os.environ["GITHUB_TOKEN"])
-          reg.push([("easyeditfs-freebsd-disk", work/"easyeditfs-freebsd.raw.zst"),
-                    ("easyeditfs-freebsd-kernel", work/"freebsd-kern.bin")])
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.push([("easyfsmod-freebsd-disk", work/"easyfsmod-freebsd.raw.zst"),
+                    ("easyfsmod-freebsd-kernel", work/"freebsd-kern.bin")])
           print("pushed freebsd")
           PY
 
@@ -82,16 +82,16 @@ jobs:
       - name: 端到端 - ext4 新建盘、写文件、二次启动读回
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          EASYEDITFS_REPOSITORY: easydev-org/easyeditfs
+          EASYFSMOD_REPOSITORY: easydev-org/easyfsmod
         run: |
           set -eu
           mkdir -p /tmp/e && qemu-img create -f qcow2 /tmp/e/target.qcow2 256M
           python3 - <<'PY'
-          from easyeditfs import Editor
+          from easyfsmod import Editor
           # 首次：mkfs + 写文件
           with Editor("/tmp/e", fs="ext4") as ed:
               ed.open("/tmp/e/target.qcow2").mkfs().mount()
-              ed.write("/hello.txt", "EASYEDITFS-OK")
+              ed.write("/hello.txt", "EASYFSMOD-OK")
               ed.umount()
               ed.close("/tmp/e/out.raw", format="raw", size_gib=128)
           print("第一次编辑完成")
@@ -100,25 +100,25 @@ jobs:
               ed.open("/tmp/e/out.raw", format="raw").mount()
               got = ed.read("/hello.txt").decode()
               ed.umount()
-          assert got == "EASYEDITFS-OK", "文件没落盘: %r" % got
+          assert got == "EASYFSMOD-OK", "文件没落盘: %r" % got
           print("ext4 端到端 PASSED:", got)
           PY
       - name: 端到端 - zfs 池
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          EASYEDITFS_REPOSITORY: easydev-org/easyeditfs
+          EASYFSMOD_REPOSITORY: easydev-org/easyfsmod
         run: |
           set -eu
           mkdir -p /tmp/z && qemu-img create -f qcow2 /tmp/z/target.qcow2 1G
           python3 - <<'PY'
-          from easyeditfs import Editor
+          from easyfsmod import Editor
           with Editor("/tmp/z", fs="zfs") as ed:
               ed.open("/tmp/z/target.qcow2")
               ed.mkfs()                         # zpool create tank /dev/vdb
               ed.run("zfs create tank/data")
-              ed.run("echo EASYEDITFS-ZFS-OK > /tank/data/hello.txt")
+              ed.run("echo EASYFSMOD-ZFS-OK > /tank/data/hello.txt")
               out = ed.run("cat /tank/data/hello.txt")[1]
-              assert "EASYEDITFS-ZFS-OK" in out, "zfs 写读失败: %r" % out
+              assert "EASYFSMOD-ZFS-OK" in out, "zfs 写读失败: %r" % out
               ed.close("/tmp/z/out.qcow2", format="qcow2")
           print("zfs 端到端 PASSED")
           PY

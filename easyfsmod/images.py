@@ -1,10 +1,10 @@
-"""easyeditfs.images — where the two appliance images live, and which fs each serves.
+"""easyfsmod.images — where the two appliance images live, and which fs each serves.
 
     debian    ext4, xfs, btrfs     a Debian appliance with e2fsprogs, xfsprogs, btrfs-progs + easyvm-agent
     freebsd   ufs, ufs2, zfs       a FreeBSD appliance with newfs, zpool/zfs + easyvm-agent
 
 Each image is TWO files published to ghcr (like the microvm disks): the root disk (`.raw.zst`) and the
-kernel (`vmlinuz`/`kernel`). easyeditfs pulls them, boots qemu with the disk on /dev/vda and the target
+kernel (`vmlinuz`/`kernel`). easyfsmod pulls them, boots qemu with the disk on /dev/vda and the target
 on /dev/vdb, and drives the agent inside.
 
 FREEBSD, NOT NETBSD, FOR THE BSD APPLIANCE: only FreeBSD's base system carries ZFS (`zpool`/`zfs` in
@@ -18,21 +18,21 @@ import pathlib
 import subprocess
 
 REGISTRY = "ghcr.io"
-REPO = os.environ.get("EASYEDITFS_REPOSITORY", "easydev-org/easyeditfs")
+REPO = os.environ.get("EASYFSMOD_REPOSITORY", "easydev-org/easyfsmod")
 
 # fs -> (appliance, ghcr disk tag, kernel tag, kernel filename, append line)
 IMAGES = {
-    "ext4":  ("debian",  "easyeditfs-debian-disk",  "easyeditfs-debian-kernel",  "vmlinuz",
+    "ext4":  ("debian",  "easyfsmod-debian-disk",  "easyfsmod-debian-kernel",  "vmlinuz",
               "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
-    "xfs":   ("debian",  "easyeditfs-debian-disk",  "easyeditfs-debian-kernel",  "vmlinuz",
+    "xfs":   ("debian",  "easyfsmod-debian-disk",  "easyfsmod-debian-kernel",  "vmlinuz",
               "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
-    "btrfs": ("debian",  "easyeditfs-debian-disk",  "easyeditfs-debian-kernel",  "vmlinuz",
+    "btrfs": ("debian",  "easyfsmod-debian-disk",  "easyfsmod-debian-kernel",  "vmlinuz",
               "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
-    "ufs":   ("freebsd", "easyeditfs-freebsd-disk", "easyeditfs-freebsd-kernel", "kernel",
+    "ufs":   ("freebsd", "easyfsmod-freebsd-disk", "easyfsmod-freebsd-kernel", "kernel",
               "console=ttyS0 root=/dev/vda rw"),
-    "ufs2":  ("freebsd", "easyeditfs-freebsd-disk", "easyeditfs-freebsd-kernel", "kernel",
+    "ufs2":  ("freebsd", "easyfsmod-freebsd-disk", "easyfsmod-freebsd-kernel", "kernel",
               "console=ttyS0 root=/dev/vda rw"),
-    "zfs":   ("freebsd", "easyeditfs-freebsd-disk", "easyeditfs-freebsd-kernel", "kernel",
+    "zfs":   ("freebsd", "easyfsmod-freebsd-disk", "easyfsmod-freebsd-kernel", "kernel",
               "console=ttyS0 root=/dev/vda rw"),
 }
 
@@ -41,7 +41,7 @@ def image_for(fs: str) -> dict:
     """Resolve the appliance image (disk + kernel paths) for a target filesystem, pulling if needed."""
     fs = fs.lower()
     if fs not in IMAGES:
-        raise SystemExit("easyeditfs: no appliance for fs %r; known: %s"
+        raise SystemExit("easyfsmod: no appliance for fs %r; known: %s"
                          % (fs, ", ".join(sorted(IMAGES))))
     appliance, disk_tag, kern_tag, kern_name, append = IMAGES[fs]
     return {"appliance": appliance, "disk_tag": disk_tag, "kernel_tag": kern_tag,
@@ -53,11 +53,11 @@ def pull(appliance: str, work: pathlib.Path, *, token: str | None = None) -> tup
     from easyvm.oci import Registry  # only needed when actually pulling
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    disk_tag = "easyeditfs-%s-disk" % appliance
-    kern_tag = "easyeditfs-%s-kernel" % appliance
+    disk_tag = "easyfsmod-%s-disk" % appliance
+    kern_tag = "easyfsmod-%s-kernel" % appliance
     kern_name = "vmlinuz" if appliance == "debian" else "kernel"
     reg = Registry(REGISTRY, REPO, token=token or os.environ.get("GITHUB_TOKEN", ""))
-    raw = work / ("easyeditfs-%s.raw" % appliance)
+    raw = work / ("easyfsmod-%s.raw" % appliance)
     if not raw.exists():
         packed = work / (disk_tag + ".raw.zst")
         reg.pull(disk_tag, packed)

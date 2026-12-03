@@ -1,4 +1,4 @@
-# easyeditfs
+# easyfsmod
 
 在**宿主**上编辑磁盘镜像的文件系统——不挂载宿主、不 chroot，而是启动一个 appliance microvm，把目标盘作为 `/dev/vdb` 挂进去，由 **机器内的内核和它自己的 mkfs/newfs/zpool** 做文件系统操作，宿主 Python 通过 **easyvm-agent（HTTP）** 逐条驱动并取回输出。
 
@@ -10,10 +10,10 @@
 ## 用法
 
 ```python
-from easyeditfs import Editor
+from easyfsmod import Editor
 
 # 编辑已存在的 ext4 盘
-with Editor(work="/tmp/e", fs="ext4") as ed:      # 自动拉 easyeditfs-debian 镜像
+with Editor(work="/tmp/e", fs="ext4") as ed:      # 自动拉 easyfsmod-debian 镜像
     ed.open("disk.qcow2")
     ed.mount()
     print(ed.ls("/etc"))
@@ -23,7 +23,7 @@ with Editor(work="/tmp/e", fs="ext4") as ed:      # 自动拉 easyeditfs-debian 
     ed.close("out.raw", format="raw", size_gib=128)
 
 # 新建一个 zfs 盘
-with Editor(work="/tmp/e", fs="zfs") as ed:       # 自动拉 easyeditfs-freebsd 镜像
+with Editor(work="/tmp/e", fs="zfs") as ed:       # 自动拉 easyfsmod-freebsd 镜像
     ed.open("blank.qcow2").mkfs()
     ed.run("zpool create -f tank /dev/vdb")
     ...
@@ -32,7 +32,7 @@ with Editor(work="/tmp/e", fs="zfs") as ed:       # 自动拉 easyeditfs-freebsd
 命令行：
 
 ```sh
-easyeditfs --fs ext4 --source disk.qcow2 --output out.raw \
+easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
     --op 'ls /etc' --put ./motd:/etc/motd --get /etc/hostname:./host
 ```
 
@@ -49,4 +49,4 @@ easyeditfs --fs ext4 --source disk.qcow2 --output out.raw \
 
 ## 镜像
 
-`easyeditfs-debian` / `easyeditfs-freebsd` 由本仓库 CI 从 easyvm-microvm 的 `debian-minimal`/`freebsd-minimal` 盘启动、装入 easyvm-agent 与 fs 工具后重新发布到 ghcr。
+`easyfsmod-debian` / `easyfsmod-freebsd` 由本仓库 CI 从 easyvm-microvm 的 `debian-minimal`/`freebsd-minimal` 盘启动、装入 easyvm-agent 与 fs 工具后重新发布到 ghcr。
