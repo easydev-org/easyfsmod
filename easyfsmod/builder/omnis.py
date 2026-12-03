@@ -105,7 +105,7 @@ runcmd:
   - mkdir -p /opt/easyfsmod/bin
   - /usr/bin/curl -sSL {agent_url} -o {agent} || /usr/bin/wget -q {agent_url} -O {agent}
   - chmod 0755 {agent}
-  - D=/tmp/diag; : > $D
+  - D=/tmp/diag; true > $D
   - echo "== agent binary ==" >> $D; ls -l {agent} >> $D 2>&1; file {agent} >> $D 2>&1 || true
   - echo "== agent -h (does the binary RUN on illumos?) ==" >> $D; {agent} -h >> $D 2>&1; echo "rc=$?" >> $D
   - echo "== direct launch test ==" >> $D; (AGENT_PORT={port} {agent} -port {port} >/tmp/agent-direct.log 2>&1 &) ; sleep 5
