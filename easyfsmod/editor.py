@@ -190,19 +190,26 @@ class Editor:
     # ------------------------------------------------------------------ partition resolution
 
     def _partition_devices(self) -> list[str]:
-        """枚举目标盘（self._device）上的分区设备名。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
+        """枚举目标盘（self._device）上真实存在的分区设备。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
         base = self._device
         if self._appliance_name == "freebsd":
-            # FreeBSD GPT 分区：/dev/vtbd1p1, p2 ...
-            return ["%sp%d" % (base, i) for i in range(1, 17)]
-        # Linux：sysfs 里 /sys/block/<disk>/ 下的 <disk>N 就是分区；拼成 /dev/<disk>N。
+            # FreeBSD GPT 分区：/dev/vtbd1p1, p2 ...（GEOM 会自动建节点；只返回存在的）
+            cand = ["%sp%d" % (base, i) for i in range(1, 17)]
+            st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
+            return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        st, out = self.run("ls -1 /sys/block/%s/ 2>/dev/null | grep -E '^%s[0-9]+$'"
+        # 先强制内核重读分区表（磁盘可能是刚分区/刚 attach 的；不动手的话 /dev/vdbN 节点不存在，
+        # blkid 一律拿到空 → 误报“没找到分区”）。partprobe/blockdev/partx 依次尝试，失败无害。
+        self.run("partprobe %s 2>/dev/null; blockdev --rereadpt %s 2>/dev/null; "
+                 "partx -u %s 2>/dev/null; udevadm settle 2>/dev/null || true" % (base, base, base))
+        # 只返回 sysfs 里真实存在的分区（<disk>N），拼成 /dev/<disk>N。
+        st, out = self.run("for d in /sys/block/%s/%s[0-9]*; do [ -e \"$d\" ] && basename \"$d\"; done"
                            % (disk, disk))
         names = ["/dev/" + tok.strip() for tok in out.split() if tok.strip().startswith(disk)]
-        if not names:
-            # 兜底：按 convention 生成（blkid 会对不存在的设备返回空，安全）。
-            names = ["%s%d" % (base, i) for i in range(1, 17)]
+        # 再兜一层：确认真实存在（test -e），过掉 sysfs 残留。
+        if names:
+            st2, o2 = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(names))
+            names = [t for t in o2.split() if t.startswith("/dev/")]
         return sorted(set(names), key=lambda s: (len(s), s))
 
     def _blkid_type(self, dev: str) -> str | None:
