@@ -76,7 +76,7 @@ MIRROR = os.environ.get("FREEBSD_MIRROR", "https://download.freebsd.org/releases
 # and `sys/` comes with it - there is no separate `syssrc` to fetch.
 SOURCE = "amd64/amd64/%s/src.txz"
 
-# = `QEMUMICROVM`, NOT `FIRECRACKER`, AND THE CONFIG FILE SAYS WHY =====================
+# = `EASYFSMOD`, NOT `FIRECRACKER`, AND THE CONFIG FILE SAYS WHY =====================
 #
 # FreeBSD's `sys/amd64/conf/FIRECRACKER` was written for AWS FIRECRACKER, and it bakes that
 # hypervisor's quirks into the kernel as `envvar` hints - because PVH bypasses the loader and there is
@@ -92,14 +92,14 @@ SOURCE = "amd64/amd64/%s/src.txz"
 # with no further output under every combination of `acpi=on/off`, `pic=on/off`, `-m 512/1024`, with
 # and without `virtio-blk`. THE WORKAROUNDS ARE FOR A HYPERVISOR THIS IS NOT.
 #
-# So `.github/freebsd-qemumicrovm.conf` is the same kernel with those two removed and the reasoning
+# So `easyfsmod/builder/freebsd-appliance.conf` is the same kernel with those two removed and the reasoning
 # written beside each, and it is copied into the source tree at build time. Everything else - the
 # virtio-MMIO bus, the ISA uart hint, `NO_LEGACY_PCIB`, `acpi.0.disabled` - is identical, because
 # qemu's microvm and Firecracker agree on those.
-KERNEL_CONF = "QEMUMICROVM"
+KERNEL_CONF = "EASYFSMOD"
 # THE CONFIG IS A FILE IN THIS REPOSITORY, not a string: it is 190 lines with comments and it is the
 # difference between a guest that boots and one that stops at an ioapic line.
-KERNEL_CONF_SOURCE = pathlib.Path(__file__).resolve().parent / "freebsd-qemumicrovm.conf"
+KERNEL_CONF_SOURCE = pathlib.Path(__file__).resolve().parent / "freebsd-appliance.conf"
 
 
 def say(msg: str) -> None:
@@ -184,7 +184,7 @@ def main() -> int:
     #
     # The patch is a repository FILE applied with `patch(1)`, not a sed here, so a failed hunk is a
     # FAILED BUILD rather than a silently unpatched kernel (see the patch's own comment for the fix).
-    patch_file = pathlib.Path(__file__).resolve().parent / "freebsd-qemumicrovm.patch"
+    patch_file = pathlib.Path(__file__).resolve().parent / "freebsd-appliance.patch"
     if patch_file.exists():
         applied = subprocess.run(["patch", "-p1", "-N", "-r", "-", "-i", str(patch_file)],
                                  cwd=str(srcdir), capture_output=True, text=True)

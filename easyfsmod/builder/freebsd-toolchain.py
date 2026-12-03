@@ -50,8 +50,8 @@ SOURCE = "amd64/amd64/%s/src.txz"
 
 # THE SAME CONFIG THE KERNEL IS BUILT FROM. It is hashed into the tag, because its `envvar` lines are
 # compiled into the toolchain's `config` output.
-KERNEL_CONF = "QEMUMICROVM"
-KERNEL_CONF_SOURCE = pathlib.Path(__file__).resolve().parent / "freebsd-qemumicrovm.conf"
+KERNEL_CONF = "EASYFSMOD"
+KERNEL_CONF_SOURCE = pathlib.Path(__file__).resolve().parent / "freebsd-appliance.conf"
 
 # THE ARTIFACT NAMES ITSELF WITH THE TAG, so a reader of ghcr sees which source and config produced it.
 ARTIFACT = "freebsd-toolchain"
@@ -133,7 +133,7 @@ def artifact_tag(source_txz: pathlib.Path) -> str:
     #
     # `kernel-toolchain` builds clang, lld, `config` and the rest of the cross-build tools. It does
     # NOT compile a kernel and it does NOT read the kernel config: `bmake kernel-toolchain` has no
-    # KERNCONF input at all. Hashing `freebsd-qemumicrovm.conf` into this tag therefore made every
+    # KERNCONF input at all. Hashing `freebsd-appliance.conf` into this tag therefore made every
     # kernel-config edit - `device atpic`, a removed tunable, a comment - INVALIDATE a toolchain that
     # those edits cannot affect. MEASURED three times on 2026-12-01: each config fix rebuilt clang for
     # forty to fifty minutes.
