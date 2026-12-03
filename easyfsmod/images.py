@@ -59,9 +59,14 @@ def pull(appliance: str, work: pathlib.Path, *, token: str | None = None) -> tup
     reg = Registry(REGISTRY, REPO, token=token or os.environ.get("GITHUB_TOKEN", ""))
     raw = work / ("easyfsmod-%s.raw" % appliance)
     if not raw.exists():
-        packed = work / (disk_tag + ".raw.zst")
-        reg.pull(disk_tag, packed)
-        subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(packed), "-o", str(raw)], check=True)
+        # `oci.pull` 对 `.zst` 层会自动解压（zstd -d --sparse），并把解压后的文件放到去掉 `.zst` 的名字。
+        # 所以目标名给成 `<disk_tag>.raw.zst`，pull 返回的是 `<disk_tag>.raw`（已解压的稀疏 raw），
+        # 不要再 zstd -d 一次（那会报 unsupported format）。
+        staged = work / (disk_tag + ".raw.zst")
+        got = reg.pull(disk_tag, staged)   # 返回解压后的路径
+        got = pathlib.Path(got)
+        if got != raw:
+            got.rename(raw)
     kernel = work / kern_name
     if not kernel.exists():
         reg.pull(kern_tag, kernel)
