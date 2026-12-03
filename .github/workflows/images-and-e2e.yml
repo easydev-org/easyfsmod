@@ -80,26 +80,17 @@ jobs:
             libncurses-dev bc libelf-dev
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: FreeBSD toolchain（先拉本仓库自身的，再退回 microvm 过渡，最后才重建）
+      - name: FreeBSD toolchain（在 easyfsmod 本仓库构建并发布，彻底不依赖 microvm）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
+          # 跳过 build 模式里那次幂等 pull：首次还没有 easyfsmod 的 toolchain，pull 会重试很久。
+          # 第一次就真编 bmake kernel-toolchain（30+ 分钟），编完 push 到 easyfsmod 包；之后可去掉此项。
+          EASYVM_TOOLCHAIN_REBUILD: "1"
         run: |
           set -eu
-          # TOOLCHAIN 归属 easyfsmod（microvm 后续会移除它）。顺序：
-          #   1) 拉 easyfsmod 自己包里的 toolchain（build 过一次后就有）
-          #   2) 过渡：拉 easyvm-microvm 的现成 toolchain（包 public、脚本字节相同、tag 命中）
-          #   3) 都没有 → bmake kernel-toolchain 重建，并push 到 easyfsmod 包
-          if EASYVM_PUBLISH_REPOSITORY=easydev-org/easyfsmod \
-               python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull; then
-            echo "用 easyfsmod 自己的 toolchain"
-          elif EASYVM_PUBLISH_REPOSITORY=easydev-org/easyvm-microvm \
-               python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull; then
-            echo "过渡：用 easyvm-microvm 的 toolchain"
-          else
-            echo "构建 toolchain 并推 easyfsmod"
-            EASYVM_PUBLISH_REPOSITORY=easydev-org/easyfsmod \
-              python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
-          fi
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
+
       - name: freebsd appliance
         env:
           GITHUB_TOKEN: "${{ github.token }}"
