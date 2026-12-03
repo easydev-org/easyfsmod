@@ -72,7 +72,8 @@ def _free_port() -> int:
 
 
 def _install_conf(server: str, hostname: str, root_pw: str) -> str:
-    """autoinstall(8) response file. The keys are prefixes of the interactive questions."""
+    """autoinstall(8) response file. Sets come from the INSTALL CD (it is full media); the HTTP server
+    only serves this response file. The agent is installed in phase 2 over the console."""
     return """System hostname = {host}
 Password for root = {pw}
 Change the default console to com0 = yes
@@ -80,13 +81,9 @@ Setup a user = no
 Which disk is the root disk = sd0
 Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = whole
 Use the default label (Y/n) = yes
-Location of sets = http
-HTTP proxy URL = none
-Server = {server}
-Server directory = pub/OpenBSD/{ver}/amd64
+Location of sets = cd0
 Set name(s) = done
-""".format(host=hostname, pw=root_pw, server=server,
-           ver=os.environ.get("OPENBSD_VERSION", "7.9"))
+""".format(host=hostname, pw=root_pw)
 
 
 def _agent_up(port: int) -> bool:
@@ -135,7 +132,8 @@ def _mirror_sets(httpdir: pathlib.Path, sets_ver: str) -> None:
     """Serve the OpenBSD sets + a custom install.site under pub/OpenBSD/<ver>/amd64 (Location of sets)."""
     sets_dir = httpdir / "pub" / "OpenBSD" / VERSION / "amd64"
     sets_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("base%s.tgz" % sets_ver, "etc%s.tgz" % sets_ver, "bsd", "bsd.mp", "bsd.rd"):
+    # OpenBSD has NO separate `etc` set (it lives inside base). Just base + bsd kernels.
+    for name in ("base%s.tgz" % sets_ver, "bsd", "bsd.mp"):
         fetch("%s/%s/amd64/%s" % (MIRROR, VERSION, name), sets_dir / name)
     # install.site: runs INSIDE the new system at the end of install (chroot). Fetches the agent from
     # the same HTTP server and installs it + an /etc/rc.local that starts it on every boot.
@@ -171,8 +169,9 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     server_ip = "10.0.2.2"
     hostname = "easyfsmod-openbsd"
     root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")
+    # HTTP serves ONLY install.conf. Sets come from the install CD (full media). The agent is
+    # installed in phase 2 over the console (login as root, fetch + arm /etc/rc.local).
     (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, root_pw))
-    _mirror_sets(httpdir, SETS_VER)
     fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
           httpdir / "easyvm-agent")
 
@@ -239,37 +238,32 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
         "-device", "virtio-blk-pci,drive=target,bootindex=1",
         "-netdev", "user,id=net0,hostname=%s" % hostname_of(),
         "-device", "virtio-net-pci,netdev=net0",
+        "-no-reboot",   # on OpenBSD's post-install reboot, EXIT qemu (disk is written) instead of
+                        # rebooting back into the install CD and looping.
     ]
     say("PHASE1: install image + blank target")
     log = open(console, "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
         f = _qmp_connect(qmp)
-        # autoinstall auto-starts after 5s at the prompt, but send A + Enter to be certain.
+        # OpenBSD autoinstall auto-starts after 5s at the prompt; still send A + Enter to be certain.
         _wait_console(console, ["(A)utoinstall", "utoinstall"], 600)
         _qmp_hmp(f, "sendkey a")
         time.sleep(1)
         _qmp_hmp(f, "sendkey ret")
-        # wait for install to finish. autoinstall prints "CONGRATULATIONS" then reboots; the reboot
-        # would re-enter the installer (CD still attached), so we POWER OFF the moment we see the done
-        # marker, before/at the reboot.
-        deadline = time.time() + 1800
+        # With -no-reboot, qemu exits when autoinstall reboots after a successful install. Wait for exit.
+        deadline = time.time() + 2400
         while time.time() < deadline:
             if proc.poll() is not None:
-                break
-            txt = console.read_text(errors="replace") if console.exists() else ""
-            if "CONGRATULATIONS" in txt or "install" in txt.lower() and "done" in txt.lower():
-                say("PHASE1: install finished marker seen; powering off")
-                _qmp_system_powerdown(f)
-                try:
-                    proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+                say("PHASE1: qemu exited (install finished & rebooted, -no-reboot)")
                 break
             time.sleep(3)
         else:
-            raise SystemExit("openbsd: phase1 install did not finish\n%s"
-                             % console.read_text(errors="replace")[-3000:])
+            raise SystemExit("openbsd: phase1 install did not finish in 2400s\n%s"
+                             % console.read_text(errors="replace")[-4000:])
+        txt = console.read_text(errors="replace")
+        if "CONGRATULATIONS" not in txt and "install" not in txt.lower():
+            raise SystemExit("openbsd: phase1 ended without a success marker\n%s" % txt[-4000:])
     finally:
         try:
             if proc.poll() is None:
@@ -302,22 +296,44 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
                    % (hostname_of(), host_port, AGENT_PORT),
         "-device", "virtio-net-pci,netdev=net0",
     ]
-    say("PHASE2: boot installed disk, wait for agent")
+    say("PHASE2: boot installed disk, log in, install agent")
     log = open(console, "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
-        deadline = time.time() + 900
+        f = _qmp_connect(qmp)
+        # wait for the login prompt on the console
+        _wait_console(console, ["login:"], 600)
+        # log in as root
+        _type(f, "root")
+        _qmp_hmp(f, "sendkey ret")
+        _wait_console(console, ["Password:"], 120)
+        _type(f, root_pw_for())
+        _qmp_hmp(f, "sendkey ret")
+        time.sleep(3)
+        # install the agent: fetch from 10.0.2.2, place it, arm /etc/rc.local, run it now.
+        cmds = [
+            "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
+            "chmod 0755 {a}".format(a=AGENT_INSTALL),
+            "printf '#!/bin/sh\\nAGENT_PORT={p} {a} -port {p} >/var/log/easyvm-agent.log 2>&1 &\\n' "
+            "> /etc/rc.local".format(p=AGENT_PORT, a=AGENT_INSTALL),
+            "chmod 0755 /etc/rc.local",
+            "AGENT_PORT={p} {a} -port {p} -addr 0.0.0.0 >/var/log/easyvm-agent.log 2>&1 &".format(
+                p=AGENT_PORT, a=AGENT_INSTALL),
+        ]
+        for c in cmds:
+            _type(f, c)
+            _qmp_hmp(f, "sendkey ret")
+            time.sleep(2)
+        # wait for the agent to answer
+        deadline = time.time() + 300
         while time.time() < deadline:
-            if proc.poll() is not None:
-                raise SystemExit("openbsd: phase2 qemu exited (%d)\n%s"
-                                 % (proc.returncode, console.read_text(errors='replace')[-3000:]))
             if _agent_up(host_port):
                 say("PHASE2: agent answered on the installed system")
                 break
             time.sleep(3)
         else:
             raise SystemExit("openbsd: agent never answered in phase2\n%s"
-                             % console.read_text(errors='replace')[-3000:])
+                             % console.read_text(errors='replace')[-4000:])
         try:
             import urllib.request
             urllib.request.urlopen("http://127.0.0.1:%d/shutdown" % host_port, data=b"", timeout=10)
@@ -334,6 +350,17 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         except Exception:  # noqa: BLE001
             pass
         log.close()
+
+
+def root_pw_for() -> str:
+    return os.environ.get("EASYVM_PASSWORD", "vmpass")
+
+
+def _type(f, text: str) -> None:
+    """Type an ASCII string over QMP sendkey, one key at a time (no newline)."""
+    from ..launch import _keyname
+    for ch in text:
+        _qmp_hmp(f, "sendkey %s" % _keyname(ch))
 
 
 def hostname_of() -> str:
