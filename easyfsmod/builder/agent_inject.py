@@ -45,15 +45,14 @@ def _write(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
 
 
 def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
-    """debian appliance 的 root tree：装 fs 工具 + agent + systemd unit。"""
-    from easyvm.rootfs import chroot
-    # 1) 文件系统工具（chroot 离线 apt，构建机已是 root）。
-    chroot(root, ["/bin/sh", "-c",
-                  "export DEBIAN_FRONTEND=noninteractive; "
-                  "apt-get update -y && apt-get install -y --no-install-recommends "
-                  "e2fsprogs xfsprogs btrfs-progs dosfstools mtools util-linux"],
-           step="apt 装 fs 工具")
-    # 2) agent 二进制。
+    """debian appliance 的 root tree：只写 easyvm-agent + systemd unit。
+
+    = 造镜像只做“放入 agent”，别的不做 ================================================
+    文件系统工具（e2fsprogs/xfsprogs/btrfs-progs）和 mke2fs 不是造镜像这一步的事——它们是
+    “用镜像改盘”时由 agent 在 guest 里装的（或 debian 本就自带 e2fsprogs）。造 appliance 镜像
+    只需要一条：让镜像一开机就有 agent。这样造镜像不碰 chroot/apt/mknod，纯文件写入，快且确定。
+    """
+    # agent 二进制。
     binary = fetch_agent(work, "linux")
     bindst = root / AGENT_INSTALL.lstrip("/")
     bindst.parent.mkdir(parents=True, exist_ok=True)
@@ -73,7 +72,7 @@ def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
     if link.is_symlink() or link.exists():
         link.unlink()
     link.symlink_to("/usr/local/lib/systemd/system/easyvm-agent.service")
-    print("agent_inject: debian 已装 agent + fs 工具", flush=True)
+    print("agent_inject: debian 已写入 agent", flush=True)
 
 
 def inject_freebsd(root: pathlib.Path, work: pathlib.Path) -> None:
