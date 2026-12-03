@@ -396,7 +396,9 @@ def build(work: pathlib.Path, distro: str) -> None:
     inject_debian(root, work)
 
     raw = work / "rootfs.raw"
-    mke2fs_image(root, raw, size_mb=131072)
+    # appliance 是“能启动的小系统”，几 GiB 足够；128 GiB 是目标盘的规格，不是 appliance 的。
+    # MEASURED: 131072M 的 raw 在单 runner 上把磁盘撑爆（No space left on device）。appliance 用 8 GiB。
+    mke2fs_image(root, raw, size_mb=int(os.environ.get("EASYFSMOD_APPLIANCE_MB", "8192")))
     to_qcow2(raw, work / (prefix + ".qcow2"))
     raw.unlink(missing_ok=True)
 
