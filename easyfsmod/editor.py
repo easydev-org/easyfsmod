@@ -144,11 +144,58 @@ class Editor:
                    % (self.fs, need),
                    "确保 mkfs.%s 工具" % self.fs, timeout=15 * 60)
 
-    def mount(self) -> "Editor":
+    def mount(self, *, subvol: str | None = None) -> "Editor":
+        """挂载 /dev/vdb 到 mount_point。
+
+        = btrfs 的子卷问题（关键）=================================================================
+        已装系统的 btrfs 盘根通常不在顶层（subvolid=5），而在一个子卷里（`@`、`@root`、`@rootfs` 等；
+        manjaro/cachyos/anduinos 用 `@`）。`mount /dev/vdb /mnt` 只挂顶层（空的，没有 /etc），
+        找不到系统文件。所以 btrfs 必须先挂顶层 → 找根子卷 → 用 `-o subvol=<name>` 重挂。
+        ext4/xfs 直接挂。传 `subvol=` 可显式指定，跳过探测。
+        """
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
-        self._must("mount /dev/vdb %s" % self.mount_point, "mount /dev/vdb")
+        if self.fs == "btrfs":
+            self._mount_btrfs(subvol)
+        else:
+            self._must("mount /dev/vdb %s" % self.mount_point, "mount /dev/vdb")
         self._mounted = True
         return self
+
+    def _mount_btrfs(self, subvol: str | None) -> None:
+        # 顶层挂到临时点，找子卷（顶层 subvolid=5 里有 @/@root 等目录）。
+        top = self.mount_point + "_top"
+        self._must("mkdir -p %s" % top, "mkdir tmp mount")
+        self._must("mount /dev/vdb %s" % top, "mount btrfs top-level")
+        try:
+            if subvol is None:
+                # 常见根子卷名，按优先级探测（目录存在即是）。
+                cand = None
+                for name in ("@", "@root", "@rootfs", "root", "ROOT"):
+                    st, _ = self.run("[ -d %s/%s ] && echo yes" % (top, name))
+                    if st == 0:
+                        # 进一步：根子卷通常含 etc/ 或 bin/
+                        st2, _ = self.run("[ -d %s/%s/etc ] || [ -d %s/%s/usr ] && echo yes"
+                                          % (top, name, top, name))
+                        if st2 == 0:
+                            cand = name
+                            break
+                if cand is None:
+                    # 顶层本身就是根（未用 @ 布局）：直接用它当挂载点即可，但我们要挂到 mount_point。
+                    # 顶层已挂在 top；把 mount_point 也指向同内容不合规，改为用 subvolid=5 重挂。
+                    cand = ""  # 空 = 顶层
+                subvol = cand
+            self._must("umount %s" % top, "umount top after probe")
+            if subvol:
+                self._must("mount -o subvol=%s /dev/vdb %s" % (subvol, self.mount_point),
+                           "mount btrfs subvol=%s" % subvol)
+                self._must("echo mounted subvol=%s" % subvol, "note")
+            else:
+                # 顶层就是根
+                self._must("mount /dev/vdb %s" % self.mount_point, "mount btrfs top-level as root")
+        except Exception:
+            # 失败也要把临时挂载清掉，避免残留。
+            self.run("umount %s 2>/dev/null || true" % top)
+            raise
 
     def umount(self) -> "Editor":
         if self._mounted:

@@ -69,4 +69,26 @@ jobs:
           assert got == f"EASYFSMOD-{fs}-OK", "落盘失败: %r" % got
           assert got2 == "nested", "嵌套文件失败: %r" % got2
           print(f"{fs}: 打开/读/改/raw 往返 全部 PASSED:", got)
+
+          # = btrfs 系统盘（根在 @ 子卷）——模拟已装系统，验证 mount() 自动找到 @ ==========
+          if fs == "btrfs":
+              import subprocess as sp
+              sysd = "/tmp/e/sys.qcow2"
+              sp.run(["qemu-img", "create", "-f", "qcow2", sysd, "1G"], check=True)
+              # 用 appliance 构造一个“根在 @”的 btrfs 盘：mkfs → 建 @ 子卷 → @/etc 放文件
+              with Editor("/tmp/e", fs="btrfs") as ed:
+                  ed.open(sysd).mkfs()
+                  # 顶层挂载 + 建 @ 子卷
+                  ed.run("mkdir -p /mnt_top && mount /dev/vdb /mnt_top")
+                  ed.run("btrfs subvolume create /mnt_top/@")
+                  ed.run("mkdir -p /mnt_top/@/etc && echo SYSTEM-ROOT-BTRFS > /mnt_top/@/etc/os-release")
+                  ed.run("umount /mnt_top")
+                  ed.close("/tmp/e/sys.raw", format="raw", size_gib=8)
+              # 现在用正常 open().mount()：应自动探测到 @ 子卷，/etc/os-release 可读
+              with Editor("/tmp/e", fs="btrfs") as ed:
+                  ed.open("/tmp/e/sys.raw", format="raw").mount()
+                  got = ed.read("/etc/os-release").decode()
+                  ed.umount()
+              assert got.strip() == "SYSTEM-ROOT-BTRFS", "btrfs @ 子卷未自动挂载: %r" % got
+              print("btrfs @ 子卷系统盘 PASSED:", got.strip())
           PY
