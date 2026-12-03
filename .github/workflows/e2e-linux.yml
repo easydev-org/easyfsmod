@@ -34,6 +34,23 @@ jobs:
           sudo apt-get install -y qemu-system-x86 qemu-utils zstd
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
+      - name: 准备 debian appliance 盘+内核（easyfsmod 只认本地，e2e 自己拉）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/debian
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/debian")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst")  # 自动解压
+          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
+          raw=d/"easyfsmod-debian-disk.raw"
+          if raw.exists(): raw.rename(d/"easyfsmod-debian.raw")
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+
       - name: 端到端 ${{ matrix.fs }}（打开/mkfs/读/改/二次启动读回）
         env:
           GITHUB_TOKEN: ${{ github.token }}
