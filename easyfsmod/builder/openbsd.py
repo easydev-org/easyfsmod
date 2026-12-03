@@ -407,29 +407,12 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # OVMF has no NVRAM boot entry for the freshly-installed disk (phase1 used -no-reboot), so it
-        # drops to the UEFI Shell. At the Shell, explicitly launch the OpenBSD EFI loader from the disk.
-        try:
-            _wait_serial(text_so_far, ["Shell>", "UEFI Interactive Shell"], 300)
-            ser.type("map -r"); ser.enter(); time.sleep(3)
-            # try each fsN until the OpenBSD loader starts (BOOTX64 banner appears on serial)
-            for fs in ("fs0", "fs1", "fs2", "fs3"):
-                ser.type("%s:\\EFI\\BOOT\\BOOTX64.EFI" % fs); ser.enter()
-                time.sleep(3)
-                if "BOOTX64" in text_so_far() or "boot>" in text_so_far():
-                    break
-            say("PHASE2: issued UEFI Shell EFI-loader commands")
-        except Exception:  # noqa: BLE001
-            pass
-        # also handle the case it did boot straight to the OpenBSD bootloader (VGA->serial switch)
-        try:
-            _wait_serial(text_so_far, ["boot>"], 60)
-            ser.type("set tty com0"); ser.enter(); time.sleep(1)
-            ser.type("boot"); ser.enter()
-            say("PHASE2: bootloader set tty com0 + boot")
-        except Exception:  # noqa: BLE001
-            pass
+        # The installed system (GPT + EFI loader) boots straight to a SERIAL login: (the installer set
+        # com0). Wait for it, then log in. (Empirically OVMF boots the EFI partition by itself here - a
+        # prior run reached `login:` with no Shell intervention, and the Shell-typing path only raced
+        # the boot and dumped commands onto the login line.)
         _wait_serial(text_so_far, ["login:"], 600)
+        time.sleep(1)
         ser.write("root"); ser.enter()
         _wait_serial(text_so_far, ["Password:"], 120)
         ser.write(root_pw_for()); ser.enter()
