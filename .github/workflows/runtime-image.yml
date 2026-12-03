@@ -1,46 +1,81 @@
 name: runtime-image
 
 # 构建 easyfsmod 运行时镜像（方案 2：内置 qemu + debian appliance 盘 + 内核，离线开箱即用），
-# 推 ghcr.io/easydev-org/easyfsmod:debian。freebsd 镜像等 FreeBSD appliance 构建好再加 :freebsd。
+# 推 ghcr.io/easydev-org/easyfsmod:debian。
+#
+# 盘的来源：不是这里独立去 ghcr 下，而是流水线喂——本 workflow 由 images-and-e2e 成功后触发
+# (workflow_run)，下载那次构建上传的 `debian-appliance` artifact（盘 .raw.zst + 内核），解压后
+# 作为 build context 的 appliance/debian/ 放进镜像。这样盘来自构建产物本身，不重复下载已发布包。
 
 on:
-  workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ["images-and-e2e"]
+    types: [completed]
     branches: [main]
-    paths: ["Dockerfile", "easyfsmod/**", ".github/workflows/runtime-image.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
+  actions: read
 
 jobs:
   debian-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # 只在被触发的 run 成功时构建（workflow_dispatch 也允许）。
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - uses: actions/checkout@v4
-      - name: 下载 debian appliance 盘 + 内核到 build context
+      - name: 下载 debian appliance artifact（来自 images-and-e2e 的构建产物）
+        if: ${{ github.event_name == 'workflow_run' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: debian-appliance
+          path: appliance/debian
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: 手动触发时从 ghcr 拉盘（无构建产物可用）
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           mkdir -p appliance/debian
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 - <<'PY'
-          import os, pathlib
+          import os, pathlib, subprocess
           from easyvm.oci import Registry
-          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           d=pathlib.Path("appliance/debian")
-          # pull 会自动把 .zst 解压成 raw
-          reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian.raw.zst"))
           reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          print("appliance files:", sorted(p.name for p in d.iterdir()))
+          target=d/"easyfsmod-debian.raw"
+          with open(got,"rb") as f: magic=f.read(4)
+          if magic==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got!=target: got.rename(target)
           PY
-          # pull 解压后的盘名去掉 .zst；统一成 easyfsmod-debian.raw（images.py 期望的名字）
+      - name: 解压盘成 easyfsmod-debian.raw（build context 里确定的文件名）
+        if: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          set -eu
           ls -la appliance/debian
-          if [ -f appliance/debian/easyfsmod-debian-disk.raw ]; then
-            mv appliance/debian/easyfsmod-debian-disk.raw appliance/debian/easyfsmod-debian.raw
-          fi
-          ls -la appliance/debian
+          python3 - <<'PY'
+          import pathlib, subprocess
+          d = pathlib.Path("appliance/debian")
+          zst = d / "easyfsmod-debian.raw.zst"
+          target = d / "easyfsmod-debian.raw"
+          if zst.exists():
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+              zst.unlink()
+          # 内核：artifact 里叫 microvm-bzImage，镜像里统一 vmlinuz
+          kern = d / "microvm-bzImage"
+          if kern.exists():
+              kern.rename(d / "vmlinuz")
+          assert target.exists() and (d/"vmlinuz").exists(), sorted(p.name for p in d.iterdir())
+          print("appliance 就绪:", sorted(p.name for p in d.iterdir()))
+          PY
       - name: docker build + push
         env:
           GITHUB_TOKEN: ${{ github.token }}

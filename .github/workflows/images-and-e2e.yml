@@ -65,6 +65,14 @@ jobs:
                                       ("easyfsmod-debian-kernel", w/"microvm-bzImage")]))
           print("pushed debian")
           PY
+      - name: 上传 debian appliance 盘+内核为 artifact（供 runtime-image 流水线取用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-appliance
+          # 传压缩盘 + 内核；runtime-image 解压后放进镜像，不重复去 ghcr 下。
+          path: |
+            img-debian/easyfsmod-debian.raw.zst
+            img-debian/microvm-bzImage
 
   build-freebsd:
     runs-on: ubuntu-24.04
