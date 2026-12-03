@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      # 串行跑（一次一个 appliance），避免 3 个 qemu microvm 同时在 runner 上抢资源导致 agent 超时。
+      max-parallel: 1
       matrix:
         fs: [ext4, btrfs, xfs]
     steps:
