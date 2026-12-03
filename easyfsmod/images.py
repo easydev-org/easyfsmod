@@ -27,6 +27,9 @@ IMAGES = {
     "ufs":   ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
     "ufs2":  ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
     "zfs":   ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
+    # NetBSD 同样 microvm + PVH 直启，virtio-blk 叫 ld0（根）/ ld1（目标），控制台 console=com。
+    "ffs":   ("netbsd",  "kernel",  "root=ld0a console=com rw"),
+    "ffs2":  ("netbsd",  "kernel",  "root=ld0a console=com rw"),
 }
 
 

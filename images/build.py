@@ -33,7 +33,7 @@ def say(m):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--appliance", required=True, choices=["debian", "freebsd"])
+    ap.add_argument("--appliance", required=True, choices=["debian", "freebsd", "netbsd"])
     ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
     a = ap.parse_args()
     work = pathlib.Path(a.work)
@@ -43,6 +43,14 @@ def main() -> int:
         say("构建 debian appliance（解 LXC tree + 写文件 + agent + mke2fs，无 chroot/无 boot）")
         from easyfsmod.builder.appliance_debian import build_debian_appliance
         build_debian_appliance(work)
+    elif a.appliance == "netbsd":
+        say("构建 netbsd appliance（sets + toolchain makefs + 注入 agent）")
+        from easyfsmod.builder import netbsd
+        packed = netbsd.build_appliance(work)
+        dst = work / "easyfsmod-netbsd.raw.zst"
+        if packed.exists() and packed != dst:
+            packed.rename(dst)
+        say("netbsd 完成：%s" % dst.name)
     else:
         say("构建 freebsd appliance（sets + toolchain makefs + 注入 agent）")
         # 纯离线：sets → configure → 注入 agent → makefs → 稀疏 128G。不启动 guest、不用 qga。

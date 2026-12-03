@@ -25,6 +25,9 @@ FAMILY = {
     "ufs": "bsd",
     "ufs2": "bsd",
     "zfs": "bsd",
+    # NetBSD's native FFS (UFS2-compatible). Its `newfs`/`fsck_ffs`/`dumpfs` are in base.
+    "ffs": "bsd",
+    "ffs2": "bsd",
 }
 
 
@@ -52,6 +55,9 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
     if fs in ("ufs", "ufs2"):
         # UFS2 IS THE POINT (`-U`); `-L` takes a volume label, `-U` enables soft updates (UFS2).
         return "newfs -U%s %s%s" % (lab, device, x)
+    if fs in ("ffs", "ffs2"):
+        # NetBSD newfs: FFSv2 is the amd64 default; no `-U`. `-L` sets the volume label.
+        return "newfs%s %s%s" % (lab, device, x)
     if fs == "zfs":
         # ZFS IS A POOL over the device, not a filesystem laid on it. The caller then uses `zfs`
         # datasets under the pool; `Editor.mount()` is not meaningful for a bare pool, so a ZFS edit

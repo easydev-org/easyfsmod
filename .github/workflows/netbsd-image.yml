@@ -1,0 +1,107 @@
+name: netbsd-image
+
+# 构建并发布 NetBSD appliance（内核 + 盘），只手动触发。
+#   easyfsmod-netbsd-kernel  netbsd-MICROVM（build.sh 交叉编译，PVH 直启，无固件）
+#   easyfsmod-netbsd-disk    appliance 盘（base+etc sets → makefs UFS2 → 稀疏 8GiB）
+# 全程离线、不依赖 microvm repo。makefs 复用 FreeBSD toolchain（写 SBLOCK_UFS2 的 UFS2）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-netbsd-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（build.sh 交叉编译需要 gcc/awk/etc）
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential zstd curl bmake \
+            libarchive-dev libbz2-dev liblzma-dev libssl-dev bc
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: NetBSD 内核（build.sh 交叉编译 netbsd-MICROVM）
+        env:
+          EASYVM_WORK: ${{ github.workspace }}/img-nbsd
+        run: |
+          set -eu
+          python3 easyfsmod/builder/netbsd-kernel.py --work "$PWD/img-nbsd"
+      - name: 发布内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-nbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-netbsd-kernel", w/"netbsd-MICROVM")]))
+          print("pushed netbsd kernel")
+          PY
+
+  build-netbsd:
+    needs: [build-netbsd-kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # 和 microvm 一致：构建在 easyvm-client 容器（ROOT）里——root 解包 NetBSD sets → owner 正确；
+    # 且需要 FreeBSD toolchain 的 makefs（--pull 复用已发布 artifact，写 SBLOCK_UFS2 的 UFS2）。
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（容器内 root）
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 拉 FreeBSD toolchain（只为拿 makefs；--pull 复用已发布 artifact）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
+        run: |
+          set -eu
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-nbsd" --pull
+      - name: 拉 NetBSD 内核（已发布的单文件 artifact）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p img-nbsd
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-netbsd-kernel", pathlib.Path("img-nbsd/netbsd-MICROVM"))
+          print("kernel pulled")
+          PY
+      - name: netbsd appliance（sets + makefs + 注入 agent，无 boot）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-nbsd
+        run: python3 images/build.py --appliance netbsd --work "$PWD/img-nbsd"
+      - name: 推 netbsd 盘+内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-nbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-netbsd-disk", w/"easyfsmod-netbsd.raw.zst"),
+                                      ("easyfsmod-netbsd-kernel", w/"netbsd-MICROVM")]))
+          print("pushed netbsd disk+kernel")
+          PY

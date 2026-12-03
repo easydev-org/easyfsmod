@@ -1,0 +1,235 @@
+"""easyfsmod — NETBSD APPLIANCE DISK (userland sets + makefs UFS2), built fully offline.
+
+Blast-radius note: this mirrors `freebsd.py`'s structure (sets -> configure -> inject agent -> makefs
+-> sparse -> zstd) but for NetBSD. The differences that matter:
+
+  sets            NetBSD publishes `base.tar.xz` + `etc.tar.xz` in `.../sets/` (FreeBSD keeps the whole
+                  userland in one `base.txz`); both must be unpacked or `init` finds no `/etc/rc.d`.
+  device name     NetBSD's virtio-blk is `ld0` (appliance root) / `ld1` (the TARGET disk); `vfs` root is
+                  `ld0a`. (FreeBSD: `vtbd0`/`vtbd1`; Linux: `vda`/`vdb`.)
+  rc.conf/rc.d    NetBSD `rc` runs `/etc/rc.d/*` and the service is enabled with `easyvm_agent=YES`
+                  (no FreeBSD `_enable` suffix) - see agent_inject.inject_netbsd.
+  fs tools        NetBSD base ships `/sbin/newfs`, `/sbin/fsck_ffs`, `/sbin/dumpfs` - nothing to install.
+  makefs          the same FreeBSD-toolchain `makefs` freebsd.py uses (writes UFS2 at SBLOCK_UFS2 that
+                  NetBSD's kernel also understands).
+
+NO BOOT, NO CHROOT: like the other appliances this only assembles a tree and runs makefs. The kernel
+(`netbsd-MICROVM`) is a separate artifact built by `netbsd-kernel.py`.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+
+PREFIX = "netbsd"
+VERSION = os.environ.get("NETBSD_VERSION", "11.1")
+MIRROR = os.environ.get("NETBSD_MIRROR", "https://cdn.netbsd.org/pub/NetBSD")
+
+# base first, then etc: base carries /sbin/init and most of /etc; the etc set completes it.
+SETS = ["base", "etc"]
+
+MAKEFS_SIZE = "8g"
+APPLIANCE_GIB = 8
+MAKEFS_INODES = "80000"
+
+
+def say(msg: str) -> None:
+    print("netbsd: %s" % msg, flush=True)
+
+
+def fetch(url: str, dest: pathlib.Path) -> pathlib.Path:
+    if dest.exists() and dest.stat().st_size > 0:
+        say("%s already present (%d MiB)" % (dest.name, dest.stat().st_size >> 20))
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    say("fetch %s" % url)
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=1800) as r, open(part, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+    part.rename(dest)
+    say("%s: %d MiB" % (dest.name, dest.stat().st_size >> 20))
+    return dest
+
+
+def run(argv: list[str], *, step: str, cwd: pathlib.Path | None = None) -> None:
+    say("$ %s" % " ".join(argv[:4]))
+    r = subprocess.run(argv, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-12:]
+        raise SystemExit("%s failed (exit %d):\n%s" % (step, r.returncode, "\n".join(tail)))
+
+
+def _sparse_ufs(image: pathlib.Path, final_gib: int) -> None:
+    """fallocate --dig-holes (makefs wrote zeros in full) + truncate to final_gib (a hole)."""
+    subprocess.run(["fallocate", "--dig-holes", str(image)], capture_output=True, text=True)
+    subprocess.run(["truncate", "-s", "%dg" % final_gib, str(image)], check=True)
+
+
+def write(root: pathlib.Path, rel: str, text: str, mode: int | None = None) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    if mode is not None:
+        p.chmod(mode)
+
+
+def configure(root: pathlib.Path, hostname: str, user: str, password: str) -> None:
+    """The facts a NetBSD guest must have, in NetBSD's own files. Mirrors freebsd.configure.
+
+    The ones a NetBSD guest needs that matter here:
+      /etc/fstab   not in any set; `rc` aborts without it, and the root is `ld0a` (root partition 'a').
+      /etc/ttys    the serial console entry must be `on` (base ships it `off`), else no getty on tty00.
+      /etc/rc.conf hostname, DHCP, sshd, and clearing the gates that abort multiuser boot.
+    """
+    say("configuring %s as %s" % (PREFIX, hostname))
+
+    write(root, "etc/hostname", hostname + "\n")
+    hosts = root / "etc/hosts"
+    text = hosts.read_text(errors="replace") if hosts.exists() else "127.0.0.1\tlocalhost\n"
+    kept = [ln for ln in text.splitlines() if not ln.startswith("127.0.1.1")]
+    hosts.write_text("\n".join(kept + ["127.0.1.1\t" + hostname]) + "\n")
+
+    # rc.conf: NetBSD's rc reads this. `rc_configured=YES` is REQUIRED or it aborts multi-user with
+    # `/etc/rc.conf is not configured. Multiuser boot aborted.` (MEASURED by microvm's netbsd build).
+    write(root, "etc/rc.conf", "\n".join([
+        "rc_configured=YES",
+        "hostname=\"%s\"" % hostname,
+        "sshd=YES",
+        "dhcpcd=YES",
+        "ifconfig_DEFAULT=DHCP",
+        "defaultroute=YES",
+        "dumpdev=NO",
+        "ntpd=NO",
+        "sendmail=NO",
+        "syslogd_flags=-ss",
+        # the agent service (enabled by agent_inject.inject_netbsd as easyvm_agent=YES)
+    ]) + "\n")
+
+    # fstab: root is `ld0a` (partition 'a' of the first virtio-blk disk). devfs at /dev is mounted by
+    # NetBSD's init itself, so it needs no line; procfs is useful for ps/sshd.
+    write(root, "etc/fstab", "\n".join([
+        "/dev/ld0a\t/\tffs\trw\t0 0",
+        "kernfs\t/kern\tkernfs\trw\t0 0",
+        "procfs\t/proc\tprocfs\trw\t0 0",
+    ]) + "\n")
+
+    # ttys: the serial console (tty00 = first 8250 uart, which is what `-serial` is) must be `on`,
+    # else there is no getty on the line the microvm boots on. NetBSD's base ships `console` and
+    # `tty00` entries; force both to `on`.
+    ttys = root / "etc/ttys"
+    if ttys.exists():
+        import re
+        text = ttys.read_text(errors="replace")
+        out = []
+        for ln in text.splitlines():
+            f = ln.split()
+            if f and f[0] in ("console", "tty00", "ttyE0"):
+                # name  getty  term  status  [secure]  -> flip status to on
+                if len(f) >= 4:
+                    f[3] = "on"
+                    ln = "\t".join(f)
+            out.append(ln)
+        ttys.write_text("\n".join(out) + "\n")
+        say("  /etc/ttys: console/tty00 -> on")
+    else:
+        say("  WARNING: no /etc/ttys")
+
+    # the account and the (root) password, written directly - NetBSD binaries cannot run on this
+    # Linux host, exactly as FreeBSD's cannot. `pwd_mkdb` runs later inside the guest if needed; here
+    # the appliance only needs root, and the agent runs as root, so a password is optional. We still
+    # set root's hash so a manual console login works.
+    import subprocess as _sub
+    hashed = _sub.run(["openssl", "passwd", "-6", password],
+                      capture_output=True, text=True, check=False).stdout.strip()
+    if hashed.startswith("$6$"):
+        mp = root / "etc/master.passwd"
+        if mp.exists():
+            lines = []
+            for ln in mp.read_text(errors="replace").splitlines():
+                f = ln.split(":")
+                if f and f[0] == "root" and len(f) > 1:
+                    f[1] = hashed
+                    ln = ":".join(f)
+                lines.append(ln)
+            mp.write_text("\n".join(lines) + "\n")
+            say("  root password set (sha512-crypt)")
+
+    # time zone, locale, DNS (qemu user-net DNS at 10.0.2.3; 1.1.1.1 fallback)
+    lt = root / "etc/localtime"
+    if lt.is_symlink() or lt.exists():
+        lt.unlink()
+    tz = root / "usr/share/zoneinfo/UTC"
+    if tz.exists():
+        lt.symlink_to("/usr/share/zoneinfo/UTC")
+    write(root, "etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n")
+
+
+def build_appliance(work: pathlib.Path) -> pathlib.Path:
+    """Build easyfsmod's netbsd appliance disk: sets -> configure -> inject agent -> makefs -> zstd.
+
+    NO boot, NO chroot - offline, like the freebsd/debian appliance builders.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    root = work / "root"
+    root.mkdir(parents=True, exist_ok=True)
+
+    if not (root / "sbin/init").exists():
+        base = "%s/NetBSD-%s" % (MIRROR, VERSION)
+        for name in SETS:
+            tar = fetch("%s/sets/%s.tar.xz" % (base, name), work / (name + ".tar.xz"))
+            say("unpacking %s" % tar.name)
+            # `tar`, not tarfile: these sets carry `./etc/...` paths and tarfile mis-places them
+            # (MEASURED in microvm: init then finds no /etc/rc.d). `tar -xJf` lays them correctly.
+            r = subprocess.run(["tar", "xJf", str(tar), "-C", str(root)],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise SystemExit("untar %s: %s" % (name, r.stderr[-400:]))
+        if not (root / "etc/rc.d").is_dir():
+            raise SystemExit("etc/rc.d missing after unpack - the sets did not unpack")
+    else:
+        say("root tree already unpacked")
+
+    configure(root, hostname=os.environ.get("EASYVM_HOSTNAME", "easyfsmod-netbsd"),
+              user=os.environ.get("EASYVM_USER", "vmuser"),
+              password=os.environ.get("EASYVM_PASSWORD", "vmpass"))
+    from .agent_inject import inject_netbsd
+    inject_netbsd(root, work)
+
+    # the FreeBSD toolchain's makefs (UFS2 at SBLOCK_UFS2; NetBSD's kernel understands it).
+    from .freebsd import _freebsd_makefs, _check_ufs2_superblock
+    makefs = _freebsd_makefs(work)
+    if makefs is None:
+        raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs" % work)
+    raw = work / "netbsd.raw"
+    run([makefs, "-t", "ffs", "-s", MAKEFS_SIZE, "-f", MAKEFS_INODES, "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2)")
+    _check_ufs2_superblock(raw)  # NetBSD boots UFS2 the same; UFS1 would cap at 2 GiB / 2038
+    # appliance system disk 8 GiB, hole-digged sparse (not the 128 GiB target disk).
+    _sparse_ufs(raw, APPLIANCE_GIB)
+    say("compressing %s -> .zst" % raw.name)
+    packed = raw.with_name(raw.name + ".zst")
+    run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(raw)], step="zstd")
+    raw.unlink(missing_ok=True)
+    say("done: %s (%d MiB on the wire)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
+def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="netbsd.py")
+    ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
+    a = ap.parse_args()
+    build_appliance(pathlib.Path(a.work))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

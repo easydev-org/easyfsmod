@@ -70,10 +70,10 @@ class Editor:
         self._accel = accel
         self._cpu = cpu
         self._mem = mem_mib
-        # 目标盘在 guest 里的设备名：Linux appliance 的 virtio-blk 是 vda/vdb（根占 vda，目标 vdb）；
-        # FreeBSD 叫 vtbd0/vtbd1（根占 vtbd0，目标 vtbd1）。freebsd 的 mkfs/mount 用错名字会
-        # `newfs: /dev/vdb: could not find special device`。
-        self._device = "/dev/vtbd1" if self._appliance_name == "freebsd" else "/dev/vdb"
+        # 目标盘在 guest 里的设备名：Linux vda/vdb（根占 vda，目标 vdb）；FreeBSD vtbd0/vtbd1；
+        # NetBSD ld0/ld1（根占 ld0，目标第二个 virtio-blk = ld1）。用错名字 mkfs/mount 会找不到设备。
+        self._device = {"freebsd": "/dev/vtbd1", "netbsd": "/dev/ld1"}.get(
+            self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
         self.app: Appliance | None = None
@@ -102,9 +102,9 @@ class Editor:
     def start(self) -> "Editor":
         if self.target is None:
             raise SystemExit("easyfsmod: call open(<disk>) before start()")
-        # FreeBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0）；Linux 用 acpi=on。
+        # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）；Linux 用 acpi=on。
         machine = ("microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
-                   if self._appliance_name == "freebsd" else None)
+                   if self._appliance_name in ("freebsd", "netbsd") else None)
         self.app = Appliance(self.work, kernel=self._kernel, appliance_disk=self._appliance_disk,
                              target=self.target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
@@ -199,8 +199,15 @@ class Editor:
         return self._partition_devices()
 
     def _partition_devices(self) -> list[str]:
-        """枚举目标盘（self._device）上真实存在的分区设备。Linux: /dev/vdbN；FreeBSD: /dev/vtbd1pN。"""
+        """枚举目标盘（self._device）上真实存在的分区设备。Linux /dev/vdbN；FreeBSD /dev/vtbd1pN；NetBSD /dev/ld1<letter>。"""
         base = self._device
+        if self._appliance_name == "netbsd":
+            # NetBSD 用 disklabel：分区是 ld1a, ld1b ... ld1p。内核读到 disklabel 会自动建这些节点，
+            # 无需 mknod。只返回真实存在的。
+            letters = "abcdefghijklmnop"
+            cand = ["%s%s" % (base, c) for c in letters]
+            st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
+            return [t for t in out.split() if t.startswith(base)]
         if self._appliance_name == "freebsd":
             cand = ["%sp%d" % (base, i) for i in range(1, 17)]
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
@@ -265,7 +272,8 @@ class Editor:
             return want
         # partition == "auto"：按 fstype 匹配，优先能当根的分区。
         fstype = {"ext4": "ext4", "xfs": "xfs", "btrfs": "btrfs",
-                  "ufs": "ufs", "ufs2": "ufs", "zfs": "zfs_member"}.get(self.fs, self.fs)
+                  "ufs": "ufs", "ufs2": "ufs", "zfs": "zfs_member",
+                  "ffs": "ffs", "ffs2": "ffs"}.get(self.fs, self.fs)
         candidates = []
         for d in devs:
             t = self._blkid_type(d)

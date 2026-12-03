@@ -120,3 +120,53 @@ def inject_freebsd(root: pathlib.Path, work: pathlib.Path) -> None:
         rcc.parent.mkdir(parents=True, exist_ok=True)
         rcc.write_text(t + '\neasyvm_agent_enable="YES"\n')
     print("agent_inject: freebsd 已装 rc.d 服务 easyvm_agent（rc.conf 启用）", flush=True)
+
+
+def inject_netbsd(root: pathlib.Path, work: pathlib.Path) -> None:
+    """netbsd appliance：拷 agent + 用 NetBSD rc.d 服务在开机启动。
+
+    NetBSD 的 rc 只跑 /etc/rc.d（不是 /usr/local/etc/rc.d），且 rcvar 就是服务名本身、rc.conf 里写
+    `easyvm_agent=YES`（没有 FreeBSD 的 `_enable` 后缀）。用自定义 start_cmd 把 agent 放后台。
+    """
+    binary = fetch_agent(work, "netbsd")
+    bindst = root / AGENT_INSTALL.lstrip("/")
+    bindst.parent.mkdir(parents=True, exist_ok=True)
+    bindst.write_bytes(binary.read_bytes())
+    bindst.chmod(0o755)
+
+    rcscript = (
+        "#!/bin/sh\n"
+        "#\n"
+        "# PROVIDE: easyvm_agent\n"
+        "# REQUIRE: NETWORKING\n"
+        "#\n"
+        ". /etc/rc.subr\n"
+        "name=\"easyvm_agent\"\n"
+        "rcvar=\"easyvm_agent\"\n"
+        "\n"
+        ": ${easyvm_agent:=NO}\n"
+        ": ${easyvm_agent_port:=%d}\n"
+        "\n"
+        "command=\"%s\"\n"
+        "command_args=\"-port ${easyvm_agent_port}\"\n"
+        "start_cmd=\"easyvm_agent_start\"\n"
+        "\n"
+        "easyvm_agent_start()\n"
+        "{\n"
+        "    echo \"easyvm-agent: starting port ${easyvm_agent_port}\" > /dev/console\n"
+        "    AGENT_PORT=\"${easyvm_agent_port}\" ${command} ${command_args} "
+        "> /var/log/easyvm-agent.log 2>&1 &\n"
+        "}\n"
+        "\n"
+        "load_rc_config $name\n"
+        "run_rc_command \"$1\"\n" % (AGENT_PORT, AGENT_INSTALL))
+    rcd = root / "etc/rc.d/easyvm_agent"
+    _write(rcd, rcscript, mode=0o755)
+
+    rcc = root / "etc/rc.conf"
+    t = rcc.read_text() if rcc.exists() else ""
+    if "easyvm_agent=" not in t:
+        rcc.parent.mkdir(parents=True, exist_ok=True)
+        rcc.write_text(t + '\neasyvm_agent="YES"\n')
+    print("agent_inject: netbsd 已装 rc.d 服务 /etc/rc.d/easyvm_agent（rc.conf easyvm_agent=YES）",
+          flush=True)

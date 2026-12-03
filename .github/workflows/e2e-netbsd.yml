@@ -1,0 +1,89 @@
+name: e2e-netbsd
+
+# 验证 NetBSD 文件系统（FFSv2，UFS2 兼容）的盘：打开、mkfs、写入、读回。
+# 用已发布的 easyfsmod-netbsd-disk / -kernel（NetBSD appliance，带 easyvm-agent + newfs/fsck_ffs）。
+# 在 KVM runner 上真起 NetBSD appliance（qemu microvm + PVH 直启 + user-net + easyvm-agent HTTP）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-netbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        fs: [ffs2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 启用 KVM（无 /dev/kvm 直接失败，禁止静默 TCG）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm 不存在"; exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          test -r /dev/kvm && test -w /dev/kvm && echo "KVM 可用"
+      - name: 准备 netbsd appliance 盘+内核（本地）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/netbsd
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/netbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-netbsd-disk", d/"easyfsmod-netbsd-disk.raw.zst"))
+          reg.pull("easyfsmod-netbsd-kernel", d/"kernel")
+          target=d/"easyfsmod-netbsd.raw"
+          with open(got,"rb") as f: magic=f.read(4)
+          if magic==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got!=target: got.rename(target)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 端到端 ${{ matrix.fs }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FS: ${{ matrix.fs }}
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          fs = os.environ["FS"]
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          with Editor("/tmp/e", fs=fs) as ed:
+              ed.open(target).mkfs()
+              ed.mount()
+              ed.write("/hello.txt", f"EASYFSMOD-{fs}-OK")
+              got = ed.read("/hello.txt").decode()
+              assert got == f"EASYFSMOD-{fs}-OK", got
+              ed.umount()
+              ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+          with Editor("/tmp/e", fs=fs) as ed:
+              ed.open("/tmp/e/out.raw", format="raw").mount()
+              got = ed.read("/hello.txt").decode()
+              ed.umount()
+          assert got == f"EASYFSMOD-{fs}-OK", "落盘失败: %r" % got
+          print(f"{fs} 打开/读/改/raw 往返 PASSED:", got)
+          PY
