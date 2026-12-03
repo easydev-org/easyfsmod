@@ -49,13 +49,27 @@ def image_for(fs: str) -> dict:
 
 
 def pull(appliance: str, work: pathlib.Path, *, token: str | None = None) -> tuple[pathlib.Path, pathlib.Path]:
-    """Pull and unpack the appliance disk + kernel into `work`; return (disk.raw, kernel)."""
-    from easyvm.oci import Registry  # only needed when actually pulling
+    """Pull and unpack the appliance disk + kernel into `work`; return (disk.raw, kernel).
+
+    = 本地预置优先（离线运行时镜像用）======================================================
+    若设了 EASYFSMOD_APPLIANCE_DIR（运行时容器镜像把 debian appliance 盘+内核预置在这里），直接用它，
+    不联网拉 ghcr——镜像开箱即用、完全离线。
+    """
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
+    kern_name = "vmlinuz" if appliance == "debian" else "kernel"
+    preset = os.environ.get("EASYFSMOD_APPLIANCE_DIR")
+    if preset:
+        pdir = pathlib.Path(preset) / appliance
+        praw = pdir / ("easyfsmod-%s.raw" % appliance)
+        pkern = pdir / kern_name
+        if praw.exists() and pkern.exists():
+            return praw, pkern
+        raise SystemExit("EASYFSMOD_APPLIANCE_DIR set but %s missing disk/kernel" % pdir)
+
+    from easyvm.oci import Registry  # only needed when actually pulling
     disk_tag = "easyfsmod-%s-disk" % appliance
     kern_tag = "easyfsmod-%s-kernel" % appliance
-    kern_name = "vmlinuz" if appliance == "debian" else "kernel"
     reg = Registry(REGISTRY, REPO, token=token or os.environ.get("GITHUB_TOKEN", ""))
     raw = work / ("easyfsmod-%s.raw" % appliance)
     if not raw.exists():

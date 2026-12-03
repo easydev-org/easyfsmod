@@ -1,0 +1,9 @@
+.git
+*.pyc
+__pycache__
+*.egg-info
+img
+img2
+.easyfsmod
+examples
+# appliance/ 由 CI 在 build context 里填，但允许 COPY（不排除）

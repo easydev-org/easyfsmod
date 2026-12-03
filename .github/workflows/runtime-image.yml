@@ -1,0 +1,54 @@
+name: runtime-image
+
+# 构建 easyfsmod 运行时镜像（方案 2：内置 qemu + debian appliance 盘 + 内核，离线开箱即用），
+# 推 ghcr.io/easydev-org/easyfsmod:debian。freebsd 镜像等 FreeBSD appliance 构建好再加 :freebsd。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["Dockerfile", "easyfsmod/**", ".github/workflows/runtime-image.yml"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  debian-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载 debian appliance 盘 + 内核到 build context
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          mkdir -p appliance/debian
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          d=pathlib.Path("appliance/debian")
+          # pull 会自动把 .zst 解压成 raw
+          reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst")
+          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
+          print("appliance files:", sorted(p.name for p in d.iterdir()))
+          PY
+          # pull 解压后的盘名去掉 .zst；统一成 easyfsmod-debian.raw（images.py 期望的名字）
+          ls -la appliance/debian
+          if [ -f appliance/debian/easyfsmod-debian-disk.raw ]; then
+            mv appliance/debian/easyfsmod-debian-disk.raw appliance/debian/easyfsmod-debian.raw
+          fi
+          ls -la appliance/debian
+      - name: docker build + push
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMG=ghcr.io/easydev-org/easyfsmod
+          docker build -t "$IMG:debian" -t "$IMG:latest" .
+          docker push "$IMG:debian"
+          docker push "$IMG:latest"
+          echo "pushed $IMG:debian"
