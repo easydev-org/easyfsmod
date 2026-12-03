@@ -73,10 +73,10 @@ def _smf_manifest() -> str:
     <dependency name="network" grouping="require_all" restart_on="error" type="service">
       <service_fmri value="svc:/milestone/network:default"/>
     </dependency>
-    <exec_method type="method" name="start" exec="{agent} -port {port}" timeout="60">
+    <exec_method type="method" name="start" exec="{agent} -port {port}" timeout_seconds="60">
       <method_context><method_credential user="root"/></method_context>
     </exec_method>
-    <exec_method type="method" name="stop" exec=":kill" timeout="60"/>
+    <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
     <property_group name="restarter" type="framework">
       <propval name="duration" type="astring" value="contract"/>
     </property_group>
@@ -113,8 +113,10 @@ runcmd:
   - echo "== agent-direct.log ==" >> $D; cat /tmp/agent-direct.log >> $D 2>&1
   - pkill -f easyvm-agent >> $D 2>&1 || true
   - echo "== svccfg import ==" >> $D; /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml >> $D 2>&1; echo "rc=$?" >> $D
-  - /usr/sbin/svcadm enable site/easyvm-agent:default >> $D 2>&1 || true; sleep 3
-  - echo "== svcs -xv ==" >> $D; /usr/sbin/svcs -xv site/easyvm-agent >> $D 2>&1 || true
+  - /usr/sbin/svcadm enable site/easyvm-agent:default >> $D 2>&1 || true; sleep 5
+  - echo "== SMF agent healthz (must be OK for autostart on reboot) ==" >> $D
+  - /usr/bin/curl -s http://127.0.0.1:{port}/healthz >> $D 2>&1 && echo "SMF-HEALTH-OK" >> $D || echo "SMF-HEALTH-FAIL" >> $D
+  - echo "== svcs -xv ==" >> $D; /usr/bin/svcs -xv site/easyvm-agent >> $D 2>&1 || true
   - cat /var/svc/log/site-easyvm-agent:default.log >> $D 2>&1 || true
   # DETERMINISTIC REPORT-BACK: POST the whole diagnostic to the host, which logs it into CI output.
   - /usr/bin/curl -s -X POST --data-binary @$D {report_url} || /usr/bin/wget -q -O /dev/null --post-file=$D {report_url} || true
@@ -277,6 +279,20 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         else:
             tail = (work / "console.log").read_text(errors="replace")[-3000:]
             raise SystemExit("omnis: agent never answered within 2400s\n%s" % tail)
+        # Verify the SMF service (autostart on reboot), not just the direct-run agent. The guest's
+        # runcmd POSTs a report; if it does not prove SMF started the agent, this appliance would
+        # come up WITHOUT an agent on the next boot - refuse to publish that.
+        import time as _t
+        for _ in range(60):
+            if diag_out.exists() and b"SMF-HEALTH-OK" in diag_out.read_bytes():
+                say("SMF-HEALTH-OK: agent autostarts on reboot (verified in guest report)")
+                break
+            _t.sleep(2)
+        else:
+            rep = diag_out.read_text(errors="replace") if diag_out.exists() else "(no report)"
+            raise SystemExit(
+                "omnis: the guest did not prove SMF autostart (no SMF-HEALTH-OK in report). The disk "
+                "would boot WITHOUT an agent. SMF manifest/import still wrong:\n%s" % rep[-2500:])
         # power off gently via the agent, then reap
         try:
             import urllib.request
