@@ -45,14 +45,25 @@ def _write(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
 
 
 def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
-    """debian appliance 的 root tree：只写 easyvm-agent + systemd unit。
+    """debian appliance 的 root tree：装文件系统工具 + easyvm-agent + systemd unit。
 
-    = 造镜像只做“放入 agent”，别的不做 ================================================
-    文件系统工具（e2fsprogs/xfsprogs/btrfs-progs）和 mke2fs 不是造镜像这一步的事——它们是
-    “用镜像改盘”时由 agent 在 guest 里装的（或 debian 本就自带 e2fsprogs）。造 appliance 镜像
-    只需要一条：让镜像一开机就有 agent。这样造镜像不碰 chroot/apt/mknod，纯文件写入，快且确定。
+    = fs 工具在“造镜像”时一次装好，运行时不现装 ==========================================
+    e2fsprogs/xfsprogs/btrfs-progs/dosfstools/mtools/util-linux 是 appliance 的本职工具：
+    mkfs/mount 目标盘靠它们。在构建期 chroot apt 一次装进镜像，开箱即用——运行时不再 apt 现装
+    （现装依赖 guest 联网、慢、且可能失败，MEASURED：每次起 appliance 都装 xfsprogs 是浪费）。
     """
-    # agent 二进制。
+    # 1) 文件系统工具（构建期 chroot apt，CI 容器是 root 且有网络）。
+    from easyvm.rootfs import chroot
+    try:
+        chroot(root, ["/bin/sh", "-c",
+                      "export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
+                      "apt-get install -y --no-install-recommends "
+                      "e2fsprogs xfsprogs btrfs-progs dosfstools mtools util-linux"],
+               step="apt 装 fs 工具")
+        print("agent_inject: debian 已装 fs 工具", flush=True)
+    except Exception as e:  # noqa: BLE001 - 装失败就明确报，不静默
+        raise SystemExit("debian appliance 装 fs 工具失败: %s" % e)
+    # 2) agent 二进制。
     binary = fetch_agent(work, "linux")
     bindst = root / AGENT_INSTALL.lstrip("/")
     bindst.parent.mkdir(parents=True, exist_ok=True)
