@@ -62,6 +62,10 @@ class Editor:
         self._accel = accel
         self._cpu = cpu
         self._mem = mem_mib
+        # 目标盘在 guest 里的设备名：Linux appliance 的 virtio-blk 是 vda/vdb（根占 vda，目标 vdb）；
+        # FreeBSD 叫 vtbd0/vtbd1（根占 vtbd0，目标 vtbd1）。freebsd 的 mkfs/mount 用错名字会
+        # `newfs: /dev/vdb: could not find special device`。
+        self._device = "/dev/vtbd1" if self._appliance_name == "freebsd" else "/dev/vdb"
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
         self.app: Appliance | None = None
@@ -127,7 +131,7 @@ class Editor:
         """
         self._ensure_mkfs_tool()
         from .appliance import mkfs_command
-        line = mkfs_command(self.fs, "/dev/vdb", label=label, extra=extra)
+        line = mkfs_command(self.fs, self._device, label=label, extra=extra)
         self._must(line, "mkfs(%s)" % self.fs, timeout=2 * 60 * 60)
         return self
 
@@ -162,7 +166,7 @@ class Editor:
         if self.fs == "btrfs":
             self._mount_btrfs(subvol)
         else:
-            self._must("mount /dev/vdb %s" % self.mount_point, "mount /dev/vdb")
+            self._must("mount %s %s" % (self._device, self.mount_point), "mount " + self._device)
         self._mounted = True
         return self
 
@@ -170,7 +174,7 @@ class Editor:
         # 顶层挂到临时点，找子卷（顶层 subvolid=5 里有 @/@root 等目录）。
         top = self.mount_point + "_top"
         self._must("mkdir -p %s" % top, "mkdir tmp mount")
-        self._must("mount /dev/vdb %s" % top, "mount btrfs top-level")
+        self._must("mount %s %s" % (self._device, top), "mount btrfs top-level")
         try:
             if subvol is None:
                 # 常见根子卷名，按优先级探测（目录存在即是）。
@@ -191,12 +195,12 @@ class Editor:
                 subvol = cand
             self._must("umount %s" % top, "umount top after probe")
             if subvol:
-                self._must("mount -o subvol=%s /dev/vdb %s" % (subvol, self.mount_point),
+                self._must("mount -o subvol=%s %s %s" % (subvol, self._device, self.mount_point),
                            "mount btrfs subvol=%s" % subvol)
                 self._must("echo mounted subvol=%s" % subvol, "note")
             else:
                 # 顶层就是根
-                self._must("mount /dev/vdb %s" % self.mount_point, "mount btrfs top-level as root")
+                self._must("mount %s %s" % (self._device, self.mount_point), "mount btrfs top-level as root")
         except Exception:
             # 失败也要把临时挂载清掉，避免残留。
             self.run("umount %s 2>/dev/null || true" % top)
