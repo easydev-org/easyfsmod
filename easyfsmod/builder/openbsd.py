@@ -73,7 +73,7 @@ def _free_port() -> int:
 
 def _install_conf(server: str, hostname: str, root_pw: str) -> str:
     """autoinstall(8) response file. install79.img is a bootable DISK (sd0); the blank target to
-    install onto is sd1. Sets are on the install image itself (Location of sets = disk)."""
+    install onto is sd1. Sets are on the install image itself (disk sd0, partition a)."""
     return """System hostname = {host}
 Password for root = {pw}
 Change the default console to com0 = yes
@@ -82,8 +82,13 @@ Which disk is the root disk = sd1
 Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = whole
 Use the default label (Y/n) = yes
 Location of sets = disk
-Set name(s) = done
-""".format(host=hostname, pw=root_pw)
+Which disk contains the install media = sd0
+Which sd0 partition has the install sets = a
+Pathname to the sets = {ver}/amd64
+Set name(s) = bsd bsd.mp base{sv}.tgz
+Continue without verification = yes
+""".format(host=hostname, pw=root_pw, ver=os.environ.get("OPENBSD_VERSION", "7.9"),
+           sv=SETS_VER)
 
 
 def _agent_up(port: int) -> bool:
