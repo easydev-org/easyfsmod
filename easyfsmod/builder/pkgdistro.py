@@ -39,7 +39,8 @@ DISTRIBUTIONS = {
     "debian": {
         "lxc": {"distro": "debian", "release": "trixie"},
         "prefix": "debian",
-        "packages": ["openssh-server", "kmod", "e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "mtools", "util-linux"],
+        # appliance 不需要 sshd（agent 走 user-net + HTTP）；只要 fs 工具 + 网络 + util-linux。
+        "packages": ["e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "mtools", "util-linux", "kmod"],
         "install": ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends"],
         "kernel_glob": None,
     }

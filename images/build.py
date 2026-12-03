@@ -24,7 +24,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from easyfsmod.builder import pkgdistro, freebsd  # noqa: E402
+from easyfsmod.builder import freebsd  # noqa: E402
 
 
 def say(m):
@@ -40,18 +40,9 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
 
     if a.appliance == "debian":
-        say("构建 debian appliance（chroot apt + 注入 agent + mke2fs）")
-        # pkgdistro.build 走 debian 分支：解 tree → apt → configure_guest → inject_debian → mke2fs。
-        os.environ["DISTRO"] = "debian"
-        pkgdistro.build(work, "debian")
-        # 产物：rootfs.qcow2（pkgdistro 命名）→ 我们的 easyfsmod-debian 盘。压成稀疏 raw.zst。
-        qcow2 = work / "debian.qcow2"
-        raw = work / "easyfsmod-debian.raw"
-        subprocess.run(["qemu-img", "convert", "-f", "qcow2", "-O", "raw", "-S", "0",
-                        str(qcow2), str(raw)], check=True)
-        packed = raw.with_name(raw.name + ".zst")
-        subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(raw)], check=True)
-        say("debian 完成：%s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+        say("构建 debian appliance（解 LXC tree + 写文件 + agent + mke2fs，无 chroot/无 boot）")
+        from easyfsmod.builder.appliance_debian import build_debian_appliance
+        build_debian_appliance(work)
     else:
         say("构建 freebsd appliance（sets + toolchain makefs + 注入 agent）")
         # 纯离线：sets → configure → 注入 agent → makefs → 稀疏 128G。不启动 guest、不用 qga。
