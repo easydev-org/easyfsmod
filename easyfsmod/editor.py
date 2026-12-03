@@ -196,7 +196,7 @@ class Editor:
             cand = ["%sp%d" % (base, i) for i in range(1, 17)]
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
-        disk = base.lstrip("/dev/")   # vdb
+        disk = base.rsplit("/", 1)[-1]   # /dev/vdb -> vdb（不能用 lstrip('/dev/')：会按字符集剥掉 v！）
         # appliance 里没有 udev/mdev 建分区节点，内核对 attach 的整盘也可能没扫分区表。三步：
         #   1) blockdev --rereadpt / partprobe 让内核重读分区表；
         #   2) 用 sysfs /sys/block/<disk>/<part>/dev（内容 "major:minor"）枚举分区——
@@ -219,16 +219,13 @@ class Editor:
         return sorted(set(names), key=lambda s: (len(s), s))
 
     def _partition_diagnostics(self) -> str:
-        disk = self._device.lstrip('/dev/')
+        disk = self._device.rsplit('/', 1)[-1]
         st, out = self.run(
             "echo '--- /proc/partitions ---'; cat /proc/partitions; "
-            "echo '--- sys mount ---'; mount | grep -E 'sysfs|/sys ' || echo 'NO /sys'; "
-            "echo '--- /sys/block/%s ---'; ls -l /sys/block/%s/ 2>&1 | head -20; "
-            "echo '--- /sys/block/%s/%s1/dev ---'; cat /sys/block/%s/%s1/dev 2>&1; "
-            "echo '--- mknod explicit vdb1 ---'; "
-            "mknod /dev/%s1 b 254 17 2>&1 && echo ok && ls -l /dev/%s1"
-            % (disk, disk, disk, disk, disk, disk, disk, disk))
-        return out[-2500:]
+            "echo '--- sys /sys/block/%s ---'; ls -l /sys/block/%s/ 2>&1 | head -20; "
+            "echo '--- /dev/%s* ---'; ls -l /dev/%s* 2>&1"
+            % (disk, disk, disk, disk))
+        return out[-2000:]
 
     def _blkid_type(self, dev: str) -> str | None:
         st, out = self.run("blkid -o value -s TYPE %s 2>/dev/null" % dev)
