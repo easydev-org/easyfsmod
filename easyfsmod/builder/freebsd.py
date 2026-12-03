@@ -604,6 +604,11 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
 
+    # makefs 保留源文件 owner。FreeBSD init 要求 /etc/login.conf 等归 root，否则 `_secure_path:
+    # /etc/login.conf is not owned by root` + `login_getclass: unknown class 'daemon'`，init 拒绝起
+    # rc.local/agent。CI 非 root 解包时 owner 是 runner uid，所以 makefs 前强制 chown 0:0（本次以
+    # root 运行；非 root 会失败，调用方需 sudo）。
+    subprocess.run(["chown", "-R", "0:0", str(root)], check=True)
     makefs = _freebsd_makefs(work)
     if makefs is None:
         raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
