@@ -1,9 +1,8 @@
-"""把 easyvm-agent 和文件系统工具装进 appliance 的 root tree（构建期，chroot/离线，不启动 guest）。
+"""把 easyvm-agent 装进 appliance 的 root tree（纯文件写入，不 chroot、不启动 guest）。
 
-debian / freebsd 两条：
-  debian  root 里 apt 装 e2fsprogs/xfsprogs/btrfs-progs，拷 easyvm-agent(linux)，写
-          /usr/local/lib/systemd/system/easyvm-agent.service 并在 multi-user.target.wants 里启用。
-  freebsd 拷 easyvm-agent(freebsd)，写 /etc/rc.local 启动（base 已自带 newfs/zfs/makefs，无需装包）。
+debian  fs 工具（e2fsprogs/xfsprogs/btrfs-progs 等）由 pkgdistro 的 debian 构建阶段（已有的装包步骤）
+        一并装进 tree；这里只拷 easyvm-agent(linux) + 写 systemd unit 并启用。
+freebsd 拷 easyvm-agent(freebsd)，写 /etc/rc.local 启动（base 自带 newfs/zfs/makefs，无需装包）。
 
 agent 二进制从 easydev-org/easyvm-agent 的 release 拉（固定 URL），缓存在 <work>。
 """
@@ -45,25 +44,12 @@ def _write(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
 
 
 def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
-    """debian appliance 的 root tree：装文件系统工具 + easyvm-agent + systemd unit。
+    """debian appliance 的 root tree：只写 easyvm-agent + systemd unit。
 
-    = fs 工具在“造镜像”时一次装好，运行时不现装 ==========================================
-    e2fsprogs/xfsprogs/btrfs-progs/dosfstools/mtools/util-linux 是 appliance 的本职工具：
-    mkfs/mount 目标盘靠它们。在构建期 chroot apt 一次装进镜像，开箱即用——运行时不再 apt 现装
-    （现装依赖 guest 联网、慢、且可能失败，MEASURED：每次起 appliance 都装 xfsprogs 是浪费）。
+    fs 工具（e2fsprogs/xfsprogs/btrfs-progs/dosfstools/mtools/util-linux）由 pkgdistro 的 debian
+    构建阶段的 packages 列表一并装进 tree（不再在这里 chroot）。这里纯文件写入 agent + unit。
     """
-    # 1) 文件系统工具（构建期 chroot apt，CI 容器是 root 且有网络）。
-    from easyvm.rootfs import chroot
-    try:
-        chroot(root, ["/bin/sh", "-c",
-                      "export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
-                      "apt-get install -y --no-install-recommends "
-                      "e2fsprogs xfsprogs btrfs-progs dosfstools mtools util-linux"],
-               step="apt 装 fs 工具")
-        print("agent_inject: debian 已装 fs 工具", flush=True)
-    except Exception as e:  # noqa: BLE001 - 装失败就明确报，不静默
-        raise SystemExit("debian appliance 装 fs 工具失败: %s" % e)
-    # 2) agent 二进制。
+    # agent 二进制。
     binary = fetch_agent(work, "linux")
     bindst = root / AGENT_INSTALL.lstrip("/")
     bindst.parent.mkdir(parents=True, exist_ok=True)

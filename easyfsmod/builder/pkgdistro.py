@@ -39,7 +39,7 @@ DISTRIBUTIONS = {
     "debian": {
         "lxc": {"distro": "debian", "release": "trixie"},
         "prefix": "debian",
-        "packages": ["openssh-server", "kmod", "e2fsprogs"],
+        "packages": ["openssh-server", "kmod", "e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "mtools", "util-linux"],
         "install": ["/usr/bin/apt-get", "install", "-y", "--no-install-recommends"],
         "kernel_glob": None,
     }
