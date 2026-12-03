@@ -192,6 +192,8 @@ class SerialClient:
 
     def enter(self) -> None:
         self.write("\r")
+        time.sleep(0.1)
+        self.write("\n")
         time.sleep(0.2)
 
 
@@ -322,12 +324,12 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
             pass
         ser.write("A"); ser.enter()
         say("PHASE1: sent A + Enter over serial")
-        # autoinstall then asks "Response file location? [http://10.0.2.2/install.conf]" (it defaults
-        # to the DHCP next-server). Accept that default with Enter so it fetches install.conf.
+        # autoinstall asks "Response file location? [http://10.0.2.2/install.conf]". Type the URL
+        # explicitly (a bare Enter did not advance in the measured run) and confirm.
         try:
-            _wait_serial(text_so_far, ["Response file location", "install.conf"], 60)
-            ser.enter()
-            say("PHASE1: accepted default response-file URL with Enter")
+            _wait_serial(text_so_far, ["Response file location"], 60)
+            ser.type("http://10.0.2.2/install.conf"); ser.enter()
+            say("PHASE1: typed response-file URL explicitly")
         except Exception:  # noqa: BLE001
             pass
         deadline = time.time() + 2400
