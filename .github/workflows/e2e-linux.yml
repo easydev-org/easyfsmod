@@ -145,12 +145,10 @@ jobs:
                          "btrfs subvolume create /mnt_top/@ && "
                          "mkdir -p /mnt_top/@/etc && echo GPT-BTRFS-OK > /mnt_top/@/etc/os-release && "
                          "umount /mnt_top")
-                  # 注意：不 size_gib 截断——GPT 备份头在盘尾，若把 raw 截到比 GPT 记录更大的尺寸，
-                  # 内核会因 GPT 尺寸不一致拒绝扫分区（真实用户盘不会这样）。
-                  ed.close("/tmp/e/gpt.raw", format="raw")
-              # partition="auto"：应跳过 EFI(vdb1)、在 vdb2 上找到 btrfs 根(@)，读到 os-release。
+                  # 不 size_gib 截断（GPT 备份头在盘尾，截大后内核会拒扫分区）。也保留 qcow2 原样。
+              # 直接对 qcow2 读回（少一次 raw 转换；partition="auto" 定位 vdb2 根 @）。
               with Editor("/tmp/e", fs="btrfs", partition="auto") as ed:
-                  ed.open("/tmp/e/gpt.raw", format="raw").mount()
+                  ed.open(gpt, format="qcow2").mount()
                   got = ed.read("/etc/os-release").decode()
                   ed.umount()
               assert got.strip() == "GPT-BTRFS-OK", "GPT 分区 btrfs 根自动定位失败: %r" % got
