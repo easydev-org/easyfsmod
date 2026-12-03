@@ -57,6 +57,11 @@ Editor(work, fs="ext4")                      # 不给 = 挂整盘（裸文件系
 `partition="auto"` 用 `blkid` 按 fstype 匹配，多个候选时优先「能当根」的那个（挂上后含 `etc/`，或
 btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行。CLI 用 `--partition 2` / `--partition auto`。
 
+在 guest 里新建分区盘时，分区建完要调 `ed.prepare_partitions()` 再 mkfs——appliance 没有 udev/mdev，
+`/dev/vdbN` 不会自动出现（会 `bad superblock`）；该方法用 `blockdev --rereadpt` + 按 sysfs 的
+`major:minor` `mknod` 出分区节点，返回可用分区列表。
+
+
 ### 边界：谁的文件系统，用谁的 guest 去改
 
 原则是**不拿 A 系统的工具写 B 系统的盘**——同族不等于同一实现，用错工具可能损坏盘：
