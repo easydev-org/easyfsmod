@@ -221,11 +221,12 @@ class Editor:
     def _partition_diagnostics(self) -> str:
         disk = self._device.rsplit('/', 1)[-1]
         st, out = self.run(
-            "echo '--- /proc/partitions ---'; cat /proc/partitions; "
-            "echo '--- sys /sys/block/%s ---'; ls -l /sys/block/%s/ 2>&1 | head -20; "
-            "echo '--- /dev/%s* ---'; ls -l /dev/%s* 2>&1"
-            % (disk, disk, disk, disk))
-        return out[-2000:]
+            "for d in /dev/%s[0-9]*; do "
+            "  echo \"== $d ==\"; blkid $d 2>&1; "
+            "  echo -n 'mount ro: '; mkdir -p /tmp/_p; umount /tmp/_p 2>/dev/null; "
+            "  mount -o ro $d /tmp/_p 2>&1 && { echo OK; ls /tmp/_p | head; umount /tmp/_p; } || echo FAIL; "
+            "done" % disk)
+        return out[-2500:]
 
     def _blkid_type(self, dev: str) -> str | None:
         # blkid 对刚 mknod 出来的分区可能因缓存/未探测返回空，先 `blkid -p` 探测，再读 TYPE。
