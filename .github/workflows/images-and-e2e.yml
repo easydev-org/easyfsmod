@@ -72,7 +72,54 @@ jobs:
             img-debian/easyfsmod-debian.raw.zst
             img-debian/microvm-bzImage
 
+  build-freebsd-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # 裸 runner（非容器）：toolchain artifact 的 obj 路径是 /home/runner/...，裸 runner 的 $PWD 与之
+    # 一致，buildkernel 才能复用 toolchain（容器 /__w 路径会失配 → config not found）。
+    # 这个 job 编“带 ZFS 的”内核并发布——microvm 的零模块内核没有 ZFS，而 easyfsmod 要编辑 zfs 盘。
+    # 内核是单文件 artifact（路径无关），build-freebsd（容器）只 pull，不重编。
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（容器内 root，无 sudo）
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs \
+            bmake build-essential libarchive-dev libbz2-dev liblzma-dev libssl-dev \
+            libncurses-dev bc libelf-dev
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: FreeBSD toolchain（--pull 复用已发布 artifact，拿 makefs/config）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
+        run: |
+          set -eu
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd" --pull
+      - name: FreeBSD 内核（带 ZFS，用 toolchain 编）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-bsd
+        run: |
+          set -eu
+          python3 easyfsmod/builder/freebsd-kernel.py --work "$PWD/img-bsd"
+      - name: 发布内核（单文件 artifact）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-bsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")]))
+          print("pushed kernel")
+          PY
+
   build-freebsd:
+    needs: [build-freebsd-kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # = 和 microvm 原版一致：整个构建在 easyvm-client 容器（ROOT）里 =====================
