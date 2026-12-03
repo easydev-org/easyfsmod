@@ -1,9 +1,10 @@
 name: images-and-e2e
 
-# 1. build-images：从 vendor tree 离线构建两个 appliance（自带 easyvm-agent + fs 工具），发布到 ghcr。
-#    debian  : LXC tree → chroot apt(e2fsprogs/xfsprogs/btrfs-progs) → 注入 agent → mke2fs ext4
+# 1. build-debian / build-freebsd：从 vendor tree 离线构建两个 appliance（只写 easyvm-agent + 开机 unit），
+#    发布到 ghcr。两个 job 各自 runner，避免一个 runner 上两套 128GiB 稀疏 raw + toolchain 累积爆盘。
+#    debian  : LXC debian tree → configure_guest(写文件) → 注入 agent → mke2fs 128GiB 稀疏 ext4
 #    freebsd : FreeBSD release sets → FreeBSD toolchain makefs(UFS2) → 注入 agent → 稀疏 128G
-#    freebsd 的 toolchain（编译 clang/lld/makefs）在本仓库重做一次，不依赖其它仓库的产物。
+#    freebsd 的 toolchain（编译 clang/lld/makefs）在本仓库重做，不依赖其它仓库产物。
 # 2. e2e：拉回镜像，用 easyfsmod 真起 appliance 改盘（ext4 往返、zfs 池），在 KVM runner 上验证。
 
 on:
@@ -17,11 +18,11 @@ permissions:
   packages: write
 
 jobs:
-  build-images:
+  build-debian:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    # DEBIAN 构建要 mknod（device_nodes 造 /dev/null 等），裸 runner 非特权会 Operation not permitted。
-    # 用 easyvm-client 容器（root + 工具 + 能 mknod），与 microvm 的构建环境一致。
+    timeout-minutes: 60
+    # DEBIAN 构建要 mknod（device_nodes 造 /dev/null），裸 runner 非特权会 Operation not permitted。
+    # 用 easyvm-client 容器（root + 工具 + 能 mknod），与 microvm 构建环境一致。
     container:
       image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
       credentials:
@@ -30,35 +31,28 @@ jobs:
       options: --cap-add NET_RAW --cap-add MKNOD
     steps:
       - uses: actions/checkout@v4
-      - name: 依赖（qemu-img/zstd/pip）—注意：构建离线，不需要 qemu-system 跑 guest
+      - name: 依赖（容器内 root，无 sudo）
         run: |
           set -eu
           apt-get update
-          apt-get install -y qemu-utils zstd parted e2fsprogs bmake build-essential libarchive-dev libbz2-dev
+          apt-get install -y qemu-utils zstd parted e2fsprogs
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-
       - name: debian appliance
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: python3 images/build.py --appliance debian --work "$PWD/img-debian"
-
       - name: 拉共享内核 microvm-bzImage
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           python3 - <<'PY'
           import os, pathlib
           from easyvm.oci import Registry
           reg=Registry("ghcr.io","easydev-org/easyvm-microvm",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("microvm-bzImage", pathlib.Path("img-debian/microvm-bzImage"))
-          print("kernel ok")
+          reg.pull("microvm-bzImage", pathlib.Path("img-debian/microvm-bzImage")); print("kernel ok")
           PY
-
-      - name: 推 debian 镜像到 ghcr
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: 推 debian 镜像
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           python3 - <<'PY'
@@ -67,40 +61,43 @@ jobs:
           w=pathlib.Path("img-debian")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           reg.push([("easyfsmod-debian-disk", w/"easyfsmod-debian.raw.zst"),
-                    ("easyfsmod-debian-kernel", w/"microvm-bzImage")])
-          print("pushed debian")
+                    ("easyfsmod-debian-kernel", w/"microvm-bzImage")]); print("pushed debian")
           PY
 
-      - name: FreeBSD toolchain（本仓库重做：bmake kernel-toolchain，产出 makefs）
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+  build-freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（toolchain 编译需要 bmake/clang 依赖；裸 runner 可 mknod）
         run: |
           set -eu
-          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
-          echo "toolchain built"
-
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils zstd parted e2fsprogs \
+            bmake build-essential libarchive-dev libbz2-dev liblzma-dev libssl-dev \
+            libncurses-dev bc libelf-dev
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: FreeBSD toolchain（本仓库重做：bmake kernel-toolchain → makefs）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
       - name: freebsd appliance
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-bsd
         run: python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
-
       - name: 拉 FreeBSD 内核
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           python3 - <<'PY'
           import os, pathlib
           from easyvm.oci import Registry
           reg=Registry("ghcr.io","easydev-org/easyvm-microvm",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("freebsd-kern.bin", pathlib.Path("img-bsd/freebsd-kern.bin"))
-          print("kernel ok")
+          reg.pull("freebsd-kern.bin", pathlib.Path("img-bsd/freebsd-kern.bin")); print("kernel ok")
           PY
-
-      - name: 推 freebsd 镜像到 ghcr
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: 推 freebsd 镜像
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           python3 - <<'PY'
@@ -109,12 +106,11 @@ jobs:
           w=pathlib.Path("img-bsd")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           reg.push([("easyfsmod-freebsd-disk", w/"easyfsmod-freebsd.raw.zst"),
-                    ("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")])
-          print("pushed freebsd")
+                    ("easyfsmod-freebsd-kernel", w/"freebsd-kern.bin")]); print("pushed freebsd")
           PY
 
   e2e:
-    needs: build-images
+    needs: [build-debian, build-freebsd]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -127,8 +123,7 @@ jobs:
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
       - name: ext4 往返（新建盘→写文件→二次启动读回）
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           mkdir -p /tmp/e && qemu-img create -f qcow2 /tmp/e/target.qcow2 256M
@@ -136,8 +131,7 @@ jobs:
           from easyfsmod import Editor
           with Editor("/tmp/e", fs="ext4") as ed:
               ed.open("/tmp/e/target.qcow2").mkfs().mount()
-              ed.write("/hello.txt", "EASYFSMOD-OK")
-              ed.umount()
+              ed.write("/hello.txt", "EASYFSMOD-OK"); ed.umount()
               ed.close("/tmp/e/out.raw", format="raw", size_gib=128)
           with Editor("/tmp/e", fs="ext4") as ed:
               ed.open("/tmp/e/out.raw", format="raw").mount()
@@ -146,8 +140,7 @@ jobs:
           print("ext4 端到端 PASSED:", got)
           PY
       - name: zfs 池
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
           mkdir -p /tmp/z && qemu-img create -f qcow2 /tmp/z/target.qcow2 1G
