@@ -1,0 +1,65 @@
+name: openbsd-image
+
+# 构建并发布 OpenBSD appliance：用官方 install.img 无人值守(autoinstall)装到空白盘 + 注入 agent。
+#   easyfsmod-openbsd-disk  已装好系统 + easyvm-agent 的 OpenBSD 盘（无 kernel，q35+OVMF 自引导）
+# 只手动触发。需要 q35 + OVMF；autoinstall 的 HTTP server 绑 :80，需 sudo。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-openbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: 启用 KVM（无 /dev/kvm 直接失败，禁止静默 TCG）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+      - name: 依赖（qemu + OVMF + zstd）
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 构建 OpenBSD appliance（autoinstall + agent）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYFSMOD_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          EASYFSMOD_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+        run: |
+          set -eu
+          # install.site 由 autoinstall 在 chroot 里执行；需要把 site 放进 sets 目录并由 install.conf
+          # 的 `Set name(s)` 选入。这里走简单路径：autoinstall 默认会执行 install.site（如果 sets
+          # 目录提供）。HTTP :80 需要 root：
+          sudo -E env "PATH=$PATH" "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
+            "EASYFSMOD_OVMF_CODE=$EASYFSMOD_OVMF_CODE" "EASYFSMOD_OVMF_VARS=$EASYFSMOD_OVMF_VARS" \
+            EASYVM_WORK="$PWD/img-obsd" python3 -c "
+          import os, pathlib, sys
+          sys.path.insert(0, '.')
+          from easyfsmod.builder import openbsd
+          openbsd.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
+          "
+      - name: 推 OpenBSD 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          sudo chown -R "$USER" img-obsd
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-obsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-openbsd-disk", w/"openbsd.raw.zst")]))
+          print("pushed openbsd disk")
+          PY

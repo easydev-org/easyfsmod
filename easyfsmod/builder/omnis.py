@@ -101,12 +101,27 @@ write_files:
     content: |
 {smf}
 runcmd:
+  - echo "=== easyfsmod: cloud-init runcmd start ===" >> /dev/console
   - mkdir -p /opt/easyfsmod/bin
   - /usr/bin/curl -sSL {agent_url} -o {agent} || /usr/bin/wget -q {agent_url} -O {agent}
   - chmod 0755 {agent}
-  - /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml
-  - /usr/sbin/svcadm enable site/easyvm-agent:default
-""".format(pw=root_password, smf=smf_indented, agent_url=agent_url, agent=AGENT_INSTALL)
+  - echo "=== easyfsmod: agent binary ===" >> /dev/console; ls -l {agent} >> /dev/console 2>&1
+  # 1) TEST THE BINARY DIRECTLY (proves it runs on illumos at all, independent of SMF)
+  - echo "=== easyfsmod: direct-launch test ===" >> /dev/console
+  - (AGENT_PORT={port} {agent} -port {port} >/var/log/easyvm-agent-direct.log 2>&1 &) ; sleep 4
+  - echo "direct log:" >> /dev/console; cat /var/log/easyvm-agent-direct.log >> /dev/console 2>&1
+  - "curl -s http://127.0.0.1:{port}/healthz >> /dev/console 2>&1 && echo DIRECT-HEALTH-OK >> /dev/console || echo DIRECT-HEALTH-FAIL >> /dev/console"
+  - pkill -f easyvm-agent || true
+  # 2) SMF IMPORT + ENABLE, with output to the console for diagnosis
+  - echo "=== easyfsmod: svccfg import ===" >> /dev/console
+  - /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml >> /dev/console 2>&1 || true
+  - /usr/sbin/svcadm enable site/easyvm-agent:default >> /dev/console 2>&1 || true
+  - sleep 3
+  - echo "=== easyfsmod: svcs -xv ===" >> /dev/console; /usr/sbin/svcs -xv site/easyvm-agent >> /dev/console 2>&1 || true
+  - cat /var/svc/log/site-easyvm-agent:default.log >> /dev/console 2>&1 || true
+  - echo "=== easyfsmod: cloud-init runcmd done ===" >> /dev/console
+""".format(pw=root_password, smf=smf_indented, agent_url=agent_url, agent=AGENT_INSTALL,
+           port=AGENT_PORT)
 
 
 def _build_seed(work: pathlib.Path, user_data: str) -> pathlib.Path:
