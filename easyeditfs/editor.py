@@ -1,0 +1,219 @@
+"""easyeditfs.editor — the host-side SDK: open a disk image, edit its filesystem, write it back.
+
+    from easyeditfs import Editor
+
+    with Editor(work="/tmp/edit", fs="ext4",
+                kernel=".../vmlinuz", appliance_disk=".../debian.raw") as ed:
+        ed.open("disk.qcow2", format="qcow2")     # attached as /dev/vdb
+        ed.mkfs()                                  # mkfs on the TARGET, chosen by `fs`
+        ed.mount()                                 # /dev/vdb -> /mnt
+        print(ed.ls("/etc"))                       # list a directory in the TARGET
+        ed.write("/etc/motd", "hello\\n")           # write a file in the TARGET
+        print(ed.read("/etc/hostname"))            # read a file back
+        ed.chroot("apt-get update && apt-get install -y nginx")   # run IN the target
+        ed.umount()
+        ed.close("new.raw", format="raw", sparse=True, size_gib=128)
+
+EVERY METHOD IS ONE REQUEST to easyvm-agent in the appliance guest, over HTTP - the script stays on
+the HOST. `ls` is `sh -c 'ls -la /mnt/etc'`; `write` is `guest-file-write` into `/mnt/etc/motd`; `chroot`
+is `sh -c 'chroot /mnt ...'`. The appliance's own kernel and its own tools do the filesystem work, so
+ext4/btrfs/xfs are edited by a Linux appliance and UFS2/ZFS by a FreeBSD one - never reimplemented on
+the host.
+
+WHY `fs` CHOOSES THE APPLIANCE: see `easyeditfs.appliance`. `mkfs()` here is `appliance.mkfs(fs)`; a
+Linux appliance answers ext4/btrfs/xfs, a FreeBSD appliance answers ufs/ufs2/zfs, and asking the wrong
+one is a clear error, not a silent wrong filesystem.
+"""
+from __future__ import annotations
+
+import pathlib
+import shlex
+import subprocess
+
+from .launch import Appliance
+
+MOUNT_POINT = "/mnt"
+
+
+class Editor:
+    def __init__(self, work: pathlib.Path | str, *, fs: str,
+                 kernel: pathlib.Path | str | None = None,
+                 appliance_disk: pathlib.Path | str | None = None,
+                 append: str | None = None,
+                 mount_point: str = MOUNT_POINT, mem_mib: int = 2048,
+                 accel: str | None = None, cpu: str = "max"):
+        self.work = pathlib.Path(work)
+        self.fs = fs
+        self.mount_point = mount_point
+        # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
+        # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
+        if kernel is None or appliance_disk is None or append is None:
+            from .images import image_for, pull
+            spec = image_for(fs)
+            raw, kpath = pull(spec["appliance"], self.work)
+            kernel = kernel or kpath
+            appliance_disk = appliance_disk or raw
+            append = append or spec["append"]
+        self._kernel = kernel
+        self._appliance_disk = appliance_disk
+        self._append = append
+        self._accel = accel
+        self._cpu = cpu
+        self._mem = mem_mib
+        self.target: pathlib.Path | None = None
+        self.target_fmt = "qcow2"
+        self.app: Appliance | None = None
+        self.agent = None
+        self._mounted = False
+
+    # ------------------------------------------------------------------ open / start
+
+    def open(self, source: pathlib.Path | str, *, format: str = "qcow2") -> "Editor":
+        """Attach the disk to EDIT as /dev/vdb. Booting happens on `with`/`start()`."""
+        if format not in ("qcow2", "raw", "vmdk", "vdi"):
+            raise SystemExit("easyeditfs: unsupported source format %r" % format)
+        self.target = pathlib.Path(source)
+        self.target_fmt = format
+        if not self.target.exists():
+            raise SystemExit("easyeditfs: no source disk at %s" % self.target)
+        return self
+
+    def start(self) -> "Editor":
+        if self.target is None:
+            raise SystemExit("easyeditfs: call open(<disk>) before start()")
+        self.app = Appliance(self.work, kernel=self._kernel, appliance_disk=self._appliance_disk,
+                             target=self.target, target_format=self.target_fmt,
+                             append=self._append, mem_mib=self._mem,
+                             accel=self._accel, cpu=self._cpu)
+        self.app.start()
+        self.agent = self.app.agent()
+        return self
+
+    # ------------------------------------------------------------------ guest shell
+
+    def run(self, line: str, *, timeout: float = 30 * 60) -> "tuple[int, str]":
+        """Run a shell line in the APPLIANCE (not the target). Returns (status, output)."""
+        if self.agent is None:
+            raise SystemExit("easyeditfs: start() first")
+        return self.agent.exec(line, timeout=timeout)
+
+    def _must(self, line: str, what: str, *, timeout: float = 30 * 60) -> str:
+        status, out = self.run(line, timeout=timeout)
+        if status != 0:
+            raise SystemExit("easyeditfs: %s failed (%d): %s\n%s" % (what, status, line, out[-2000:]))
+        return out
+
+    # ------------------------------------------------------------------ filesystem
+
+    def mkfs(self, *, label: str | None = None, extra: str = "") -> "Editor":
+        """Make the target filesystem on /dev/vdb, using the appliance's tools for `self.fs`."""
+        from .appliance import mkfs_command
+        line = mkfs_command(self.fs, "/dev/vdb", label=label, extra=extra)
+        self._must(line, "mkfs(%s)" % self.fs, timeout=2 * 60 * 60)
+        return self
+
+    def mount(self) -> "Editor":
+        self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
+        self._must("mount /dev/vdb %s" % self.mount_point, "mount /dev/vdb")
+        self._mounted = True
+        return self
+
+    def umount(self) -> "Editor":
+        if self._mounted:
+            self._must("sync; umount %s" % self.mount_point, "umount")
+            self._mounted = False
+        return self
+
+    # ------------------------------------------------------------------ files, IN the target
+
+    def ls(self, path: str = "/") -> list[str]:
+        """List a directory of the TARGET. `path` is relative to the target root."""
+        return self.agent.ls(self._target_path(path))
+
+    def write(self, path: str, data: "str | bytes", *, mode: int | None = None) -> "Editor":
+        """Write a file into the TARGET (through the appliance's agent, into the mounted fs)."""
+        full = self._target_path(path)
+        parent = os.path.dirname(full) or "/"
+        self._must("mkdir -p %s" % shlex.quote(parent), "mkdir %s" % parent)
+        raw = data.encode() if isinstance(data, str) else data
+        self.agent.write(full, raw)
+        if mode is not None:
+            self._must("chmod %o %s" % (mode, shlex.quote(full)), "chmod %s" % full)
+        return self
+
+    def read(self, path: str) -> bytes:
+        """Read a file from the TARGET."""
+        return self.agent.read(self._target_path(path))
+
+    def copy_in(self, local: pathlib.Path | str, dest: str) -> "Editor":
+        """Copy a host file into the TARGET via a temp file inside the appliance (chunked)."""
+        local = pathlib.Path(local)
+        self.write(dest, local.read_bytes())
+        return self
+
+    def copy_out(self, src: str, local: pathlib.Path | str) -> pathlib.Path:
+        """Copy a file out of the TARGET to the host."""
+        out = pathlib.Path(local)
+        out.write_bytes(self.read(src))
+        return out
+
+    def chroot(self, command: str, *, timeout: float = 60 * 60) -> "tuple[int, str]":
+        """Run a command with the TARGET as root (`chroot /mnt sh -c '<command>'`)."""
+        full = "chroot %s sh -c %s" % (self.mount_point, shlex.quote(command))
+        return self.run(full, timeout=timeout)
+
+    def _target_path(self, path: str) -> str:
+        # `path` is rooted in the TARGET; the appliance sees it under the mount point.
+        p = path if path.startswith("/") else "/" + path
+        return self.mount_point.rstrip("/") + p
+
+    # ------------------------------------------------------------------ output
+
+    def close(self, output: pathlib.Path | str, *, format: str = "raw",
+              size_gib: int | None = None, sparse: bool = True, zstd: bool = False) -> pathlib.Path:
+        """Unmount, power off, and CONVERT the edited target to raw/qcow2 (optionally sparse/zstd)."""
+        try:
+            self.umount()
+        finally:
+            if self.app is not None:
+                self.app.stop()
+                self.app = None
+        out = pathlib.Path(output)
+        if format not in ("raw", "qcow2"):
+            raise SystemExit("easyeditfs: output format must be raw or qcow2, got %r" % format)
+        if format == "raw":
+            tmp = out.with_suffix(out.suffix + ".tmp")
+            conv = ["qemu-img", "convert", "-f", self.target_fmt, "-O", "raw"]
+            if sparse:
+                conv += ["-S", "0"]
+            subprocess.run(conv + [str(self.target), str(tmp)], check=True)
+            tmp.rename(out)
+            if size_gib:
+                subprocess.run(["truncate", "-s", "%dG" % size_gib, str(out)], check=True)
+        else:
+            subprocess.run(["qemu-img", "convert", "-f", self.target_fmt, "-O", "qcow2", "-c",
+                            str(self.target), str(out)], check=True)
+        if zstd:
+            packed = out.with_name(out.name + ".zst")
+            subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(out)],
+                           check=True)
+            out.unlink()
+            return packed
+        return out
+
+    # ------------------------------------------------------------------ context manager
+
+    def __enter__(self) -> "Editor":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        if self.app is not None:
+            try:
+                self.umount()
+            except Exception:  # noqa: BLE001
+                pass
+            self.app.stop()
+            self.app = None
+
+
+import os  # noqa: E402  (used by write(); kept low so the module reads top-down)

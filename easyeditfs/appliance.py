@@ -1,0 +1,60 @@
+"""easyeditfs.appliance — which filesystem tools a target fs needs, and the mkfs line for it.
+
+A FILESYSTEM IS MADE BY THE APPLIANCE THAT KNOWS IT, on the target block device:
+
+    ext4   Linux   mkfs.ext4 -F /dev/vdb
+    xfs    Linux   mkfs.xfs -f /dev/vdb
+    btrfs  Linux   mkfs.btrfs -f /dev/vdb
+    ufs    BSD     newfs -U /dev/vdb           (UFS2)
+    ufs2   BSD     newfs -U /dev/vdb           (UFS2, explicit)
+    zfs    BSD     zpool create -f tank /dev/vdb   (a pool, not a mount-on-device fs)
+
+`newfs` and `zpool` are FreeBSD's, and a Linux appliance cannot make them - which is why `fs` selects
+the appliance IMAGE, not just a command. The images (`easyeditfs/linux`, `easyeditfs/bsd`) carry
+exactly these tools; `EASYEDITFS_IMAGE` names which published image to boot.
+"""
+from __future__ import annotations
+
+import shlex
+
+# fs -> the appliance family that owns it.
+FAMILY = {
+    "ext4": "linux",
+    "xfs": "linux",
+    "btrfs": "linux",
+    "ufs": "bsd",
+    "ufs2": "bsd",
+    "zfs": "bsd",
+}
+
+
+def family_for(fs: str) -> str:
+    f = FAMILY.get(fs.lower())
+    if f is None:
+        raise SystemExit("easyeditfs: unknown fs %r; known: %s" % (fs, ", ".join(sorted(FAMILY))))
+    return f
+
+
+def mkfs_command(fs: str, device: str = "/dev/vdb", *,
+                 label: str | None = None, extra: str = "") -> str:
+    """The one shell line that creates `fs` on `device`, run inside the matching appliance."""
+    fs = fs.lower()
+    fam = family_for(fs)
+    lab = (" -L %s" % shlex.quote(label)) if label else ""
+    x = (" " + extra) if extra else ""
+    if fs == "ext4":
+        return "mkfs.ext4 -F%s %s%s" % (lab, device, x)
+    if fs == "xfs":
+        # `-f` because an image may already carry a signature; a fresh device ignores it.
+        return "mkfs.xfs -f%s %s%s" % (lab, device, x)
+    if fs == "btrfs":
+        return "mkfs.btrfs -f%s %s%s" % (lab, device, x)
+    if fs in ("ufs", "ufs2"):
+        # UFS2 IS THE POINT (`-U`); `-L` takes a volume label, `-U` enables soft updates (UFS2).
+        return "newfs -U%s %s%s" % (lab, device, x)
+    if fs == "zfs":
+        # ZFS IS A POOL over the device, not a filesystem laid on it. The caller then uses `zfs`
+        # datasets under the pool; `Editor.mount()` is not meaningful for a bare pool, so a ZFS edit
+        # uses `zpool`/`zfs mount` through `Editor.run`.
+        return "zpool create -f%s tank %s%s" % (lab, device, x)
+    raise SystemExit("easyeditfs: no mkfs for %r" % fs)

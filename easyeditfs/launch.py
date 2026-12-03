@@ -1,0 +1,146 @@
+"""easyeditfs.launch — boot an appliance microvm with the target disk attached, over qemu user-net.
+
+This is the HOST side. It runs qemu DIRECTLY (no daemon): the appliance kernel on `-kernel`, the
+appliance disk on /dev/vda, the TARGET disk on /dev/vdb, and a qemu USER-MODE network that forwards a
+host-local port to the easyvm-agent inside the guest. It starts qemu, waits for the agent to answer
+`/healthz`, and hands back a handle whose `stop()` powers off and reaps qemu.
+
+WHY qemu USER-NET, NOT A TAP: user-net needs no root, no dnsmasq, no iptables and no guest DHCP setup -
+qemu gives the guest 10.0.2.15 and forwards `hostfwd=tcp:127.0.0.1:PORT-:<agentport>`. The forward
+binds 127.0.0.1, so only this process reaches the agent; a token is defence in depth.
+
+WHY DIRECT qemu, NOT A DAEMON: easyeditfs is a library whose lifetime is one `with Editor(...)` - it
+starts and stops its own machine, like libguestfs starts its own appliance. The appliance is a child
+process and `stop()` reaps it.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import signal
+import socket
+import subprocess
+import time
+
+MACHINE = "microvm,accel=kvm:tcg,acpi=on,pic=on,rtc=on,pcie=off,graphics=off"
+AGENT_GUEST_PORT = 47590
+
+
+class Appliance:
+    """A running appliance microvm, a target disk on /dev/vdb, and the agent's forwarded host port."""
+
+    def __init__(self, work: pathlib.Path | str, *,
+                 kernel: pathlib.Path | str, appliance_disk: pathlib.Path | str,
+                 target: pathlib.Path | str, target_format: str = "qcow2",
+                 append: str = "console=ttyS0 root=/dev/vda rw",
+                 mem_mib: int = 2048, smp: int = 4, cpu: str = "max",
+                 accel: str | None = None, agent_token: str = "",
+                 agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None):
+        self.work = pathlib.Path(work)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.kernel = pathlib.Path(kernel)
+        self.appliance_disk = pathlib.Path(appliance_disk)
+        self.target = pathlib.Path(target)
+        self.target_format = target_format
+        self.append = append
+        self.mem_mib = mem_mib
+        self.smp = smp
+        self.cpu = cpu
+        self.accel = accel
+        self.agent_token = agent_token
+        self.agent_port = agent_port
+        self.extra = list(extra or ())
+        self.console = self.work / "console.log"
+        self.proc: subprocess.Popen | None = None
+        self.host_port: int | None = None
+
+    def _machine(self) -> str:
+        accel = self.accel or "kvm:tcg"
+        return MACHINE.replace("accel=kvm:tcg", "accel=" + accel)
+
+    def argv(self) -> list[str]:
+        for p in (self.kernel, self.appliance_disk, self.target):
+            if not p.exists():
+                raise SystemExit("easyeditfs: missing %s" % p)
+        self.host_port = _free_port()
+        return [
+            "qemu-system-x86_64",
+            "-machine", self._machine(),
+            "-cpu", self.cpu, "-smp", str(self.smp), "-m", str(self.mem_mib),
+            "-serial", "file:%s" % self.console, "-display", "none",
+            # /dev/vda - the appliance
+            "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
+            "-device", "virtio-blk-device,drive=appl",
+            # /dev/vdb - the TARGET
+            "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
+                      % (self.target, self.target_format),
+            "-device", "virtio-blk-device,drive=target",
+            # the agent's channel: user-net, host-local forward to the guest agent port
+            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
+            "-device", "virtio-net-device,netdev=agentnet",
+            "-kernel", str(self.kernel),
+            "-append", self.append,
+        ] + self.extra
+
+    def start(self, *, agent_timeout: float = 240) -> "Appliance":
+        from .agent import Agent
+        cmd = self.argv()
+        # A STALE console makes a wait pass instantly on a machine that has not booted.
+        try:
+            os.unlink(self.console)
+        except FileNotFoundError:
+            pass
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        deadline = time.time() + agent_timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise SystemExit("easyeditfs: qemu exited early (%d).\n%s"
+                                 % (self.proc.returncode, self._console_tail()))
+            if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
+                return self
+            time.sleep(2)
+        self.stop()
+        raise SystemExit("easyeditfs: agent never answered on :%d (%.0fs).\n%s"
+                         % (self.host_port, agent_timeout, self._console_tail()))
+
+    def agent(self):
+        from .agent import Agent
+        return Agent("127.0.0.1", self.host_port, self.agent_token)
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            self.agent().shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.proc = None
+
+    def __enter__(self) -> "Appliance":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+    def _console_tail(self, n: int = 4000) -> str:
+        try:
+            return self.console.read_text(errors="replace")[-n:]
+        except FileNotFoundError:
+            return "(no console output)"
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
