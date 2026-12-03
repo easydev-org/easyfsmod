@@ -407,11 +407,21 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # the installed system's bootloader also defaults to VGA; switch it to serial, then boot
+        # OVMF has no NVRAM boot entry for the freshly-installed disk (phase1 used -no-reboot), so it
+        # drops to the UEFI Shell. At the Shell, explicitly launch the OpenBSD EFI loader from the disk.
         try:
-            _wait_serial(text_so_far, ["BOOTX64", "boot>"], 300)
-            ser.type("set tty com0"); ser.enter()
-            time.sleep(1)
+            _wait_serial(text_so_far, ["Shell>", "UEFI Interactive Shell"], 300)
+            # refresh the device map, then try the disk's EFI loader on fs0..fs3 (whichever holds it)
+            for cmd in ("map -r", "fs0:\\EFI\\BOOT\\BOOTX64.EFI",
+                        "fs1:\\EFI\\BOOT\\BOOTX64.EFI", "fs2:\\EFI\\BOOT\\BOOTX64.EFI"):
+                ser.type(cmd); ser.enter(); time.sleep(2)
+            say("PHASE2: issued UEFI Shell EFI-loader commands")
+        except Exception:  # noqa: BLE001
+            pass
+        # also handle the case it did boot straight to the OpenBSD bootloader (VGA->serial switch)
+        try:
+            _wait_serial(text_so_far, ["boot>"], 60)
+            ser.type("set tty com0"); ser.enter(); time.sleep(1)
             ser.type("boot"); ser.enter()
             say("PHASE2: bootloader set tty com0 + boot")
         except Exception:  # noqa: BLE001
