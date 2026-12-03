@@ -44,10 +44,17 @@ jobs:
           from easyvm.oci import Registry
           d=pathlib.Path("/tmp/e/debian")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst")  # 自动解压
+          import subprocess
+          got = pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst"))
           reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          raw=d/"easyfsmod-debian-disk.raw"
-          if raw.exists(): raw.rename(d/"easyfsmod-debian.raw")
+          # 确定地解压成 easyfsmod-debian.raw（不依赖 pull 的自动解压/命名）。
+          target = d/"easyfsmod-debian.raw"
+          with open(got, "rb") as f: magic = f.read(4)
+          if magic == b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got != target:
+            got.rename(target)
           print("appliance:", sorted(p.name for p in d.iterdir()))
           PY
 
