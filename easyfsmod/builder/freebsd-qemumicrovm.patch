@@ -1,0 +1,47 @@
+--- a/sys/x86/xen/pv.c
++++ b/sys/x86/xen/pv.c
+@@ -62,6 +62,7 @@
+ #include <machine/intr_machdep.h>
+ #include <x86/acpica_machdep.h>
+ #include <x86/apicvar.h>
++#include <x86/clock.h>
+ #include <x86/init.h>
+ #include <machine/pc/bios.h>
+ #include <machine/smp.h>
+@@ -198,6 +199,36 @@
+ 
+ 	/* Set the hooks for early functions that diverge from bare metal */
+ 	init_ops = xen_pvh_init_ops;
++
++	/*
++	 * = NOT EVERY PVH HOST IS XEN, AND `xen_delay` ASSUMES ONE ================
++	 *
++	 * qemu's `-machine microvm` starts a kernel through the PVH entry
++	 * (`XEN_ELFNOTE_PHYS32_ENTRY` -> `xen_start32`) but is NOT a Xen hypervisor:
++	 * it publishes no `HYPERVISOR_shared_info` page. So `xen_delay()`, which
++	 * `xen_pvh_init_ops` installs as `early_delay`, dereferences a page that does
++	 * not exist and the kernel takes a page fault in `pvclock_get_timecount()`
++	 * before it can print anything else.
++	 *
++	 * MEASURED on install run 46771762814 under qemu 10.2:
++	 *
++	 *     panic: page fault
++	 *     pvclock_get_timecount() at pvclock_get_timecount+0x10
++	 *     xen_delay() at xen_delay+0x1d
++	 *     start_TSC() at start_TSC+0xfd
++	 *     pagezero() at pagezero+0x135
++	 *     mi_startup() at mi_startup+0x1ed
++	 *
++	 * `isxen()` already distinguishes the two (it scans the hypervisor CPUID
++	 * leaves for Xen's signature). On a non-Xen PVH host, keep the PVH
++	 * `parse_preload_data`/`parse_memmap`/`early_clock_source_init` - those read
++	 * `start_info`, which qemu provides, and `xen_clock_init` is empty - but take
++	 * `early_delay` from the native implementation. That is `i8254_delay`, and
++	 * qemu's microvm has the 8254 PIT, so `tsc_freq_tc()` calibrates normally and
++	 * `start_TSC()` finds a non-zero `tsc_freq` without ever calling into Xen.
++	 */
++	if (!isxen())
++		init_ops.early_delay = i8254_delay;
+ 	hvm_start_flags = start_info->flags;
+ 
+ 	/* Now we can jump into the native init function */
