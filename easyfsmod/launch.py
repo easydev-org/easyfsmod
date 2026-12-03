@@ -82,7 +82,7 @@ class Appliance:
             "-append", self.append,
         ] + self.extra
 
-    def start(self, *, agent_timeout: float = 240) -> "Appliance":
+    def start(self, *, agent_timeout: float = 360) -> "Appliance":
         from .agent import Agent
         cmd = self.argv()
         # A STALE console makes a wait pass instantly on a machine that has not booted.
@@ -117,13 +117,16 @@ class Appliance:
         try:
             self.proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
-            self.proc.send_signal(signal.SIGTERM)
+            self.proc.terminate()
             try:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=10)
+        # 确认端口释放：给 OS 一点时间回收监听 socket，避免下一个实例 bind 同一端口失败。
         self.proc = None
+        import time as _t
+        _t.sleep(1)
 
     def __enter__(self) -> "Appliance":
         return self.start()
