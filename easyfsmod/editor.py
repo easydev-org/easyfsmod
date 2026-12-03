@@ -228,9 +228,14 @@ class Editor:
         return out[-2000:]
 
     def _blkid_type(self, dev: str) -> str | None:
-        st, out = self.run("blkid -o value -s TYPE %s 2>/dev/null" % dev)
-        t = out.strip()
-        return t or None
+        # blkid 对刚 mknod 出来的分区可能因缓存/未探测返回空，先 `blkid -p` 探测，再读 TYPE。
+        st, out = self.run("blkid -p -o value -s TYPE %s 2>/dev/null; "
+                           "blkid -o value -s TYPE %s 2>/dev/null" % (dev, dev))
+        for line in out.splitlines():
+            t = line.strip()
+            if t:
+                return t
+        return None
 
     def _resolve_device(self) -> str:
         """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
@@ -256,6 +261,17 @@ class Editor:
             t = self._blkid_type(d)
             if t and (t == fstype or (fstype == "ufs" and t.startswith("ufs"))):
                 candidates.append(d)
+        # blkid 对刚 mknod 的分区可能仍返回空（没有 udev 缓存）。兜底：逐个尝试 ro 挂载 + 校验根特征。
+        if not candidates:
+            for d in devs:
+                st, out = self.run(
+                    "mkdir -p /tmp/_probe; umount /tmp/_probe 2>/dev/null; "
+                    "mount -o ro %s /tmp/_probe 2>/dev/null || exit 1; "
+                    "if [ -d /tmp/_probe/etc ] || [ -d /tmp/_probe/@ ] || [ -d /tmp/_probe/@root ] "
+                    "   || [ -d /tmp/_probe/usr ] || [ -d /tmp/_probe/bin ]; then echo CAND; fi; "
+                    "umount /tmp/_probe 2>/dev/null || true" % d)
+                if "CAND" in out:
+                    candidates.append(d)
         if not candidates:
             raise SystemExit(
                 "easyfsmod: partition='auto' 但 %s 上没找到 %s 分区（发现的分区: %s）。"
