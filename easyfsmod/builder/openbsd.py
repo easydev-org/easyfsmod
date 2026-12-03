@@ -362,8 +362,14 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
     """Boot ONLY the installed disk; log in over serial; install + arm the agent; verify /healthz."""
     code, vsrc = _ovmf(work)
     import shutil
+    # REUSE phase1's writable vars: it now carries the NVRAM boot entry the installer registered, so
+    # OVMF boots the installed disk instead of dropping to the UEFI Shell.
     v2 = work / "OVMF_VARS.p2.fd"
-    shutil.copy2(vsrc, v2)
+    v1 = work / "OVMF_VARS.p1.fd"
+    if v1.exists():
+        shutil.copy2(v1, v2)
+    else:
+        shutil.copy2(vsrc, v2)
     host_port = _free_port()
     serial_arg, serial_sock = _serial_pty(work, "p2")
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -401,6 +407,15 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
+        # the installed system's bootloader also defaults to VGA; switch it to serial, then boot
+        try:
+            _wait_serial(text_so_far, ["BOOTX64", "boot>"], 300)
+            ser.type("set tty com0"); ser.enter()
+            time.sleep(1)
+            ser.type("boot"); ser.enter()
+            say("PHASE2: bootloader set tty com0 + boot")
+        except Exception:  # noqa: BLE001
+            pass
         _wait_serial(text_so_far, ["login:"], 600)
         ser.write("root"); ser.enter()
         _wait_serial(text_so_far, ["Password:"], 120)
