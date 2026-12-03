@@ -43,6 +43,21 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 | ext4 / xfs / btrfs | debian | e2fsprogs / xfsprogs / btrfs-progs |
 | ufs / ufs2 / zfs | freebsd | newfs / zpool+zfs（base 自带）|
 
+### 边界：谁的文件系统，用谁的 guest 去改
+
+原则是**不拿 A 系统的工具写 B 系统的盘**——同族不等于同一实现，用错工具可能损坏盘：
+
+- **FreeBSD UFS2** ✅ 本仓库 freebsd appliance（自家 newfs/fsck/mount，已 e2e 全绿）。
+- **ZFS**：FreeBSD 用的是 **OpenZFS**，与 **illumos（OpenIndiana/SmartOS）同源**，数据池通常可 `zpool import`
+  互通；**Oracle Solaris 的 ZFS 已分叉**（停在 pool v28 后走自己的路），新特性可能不认。
+- **NetBSD FFS2 / OpenBSD FFS**：与 UFS2 同属 4.4BSD FFS 家族、magic 甚至相同，但 inode 布局、
+  feature 标志、扩展属性、soft updates、dirhash 等有差异，**不建议**用 FreeBSD 的 newfs/fsck 去写。
+  NetBSD/OpenBSD 盘应各自用 NetBSD/OpenBSD appliance（各自内核 + `newfs_ffs`/`disklabel`）。
+- **Solaris UFS**：又是另一套布局，与 FreeBSD UFS2 不通用。
+
+要支持 NetBSD/OpenBSD/illumos，需各自新增 appliance（各自内核 + 用户态工具），而非复用 freebsd 镜像。
+
+
 ## 依赖
 
 宿主：`qemu-system-x86_64`、`qemu-img`、（加速用）`/dev/kvm`。qemu 是**系统依赖**（像 libguestfs 依赖系统 qemu），不是 pip 包。
