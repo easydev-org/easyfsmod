@@ -208,18 +208,33 @@ class Editor:
         out = pathlib.Path(output)
         if format not in ("raw", "qcow2"):
             raise SystemExit("easyfsmod: output format must be raw or qcow2, got %r" % format)
-        if format == "raw":
+        # = 稀疏盘的大小取决于“怎么写”，不是“转一遍” ====================================
+        #
+        # MEASURED（8G ext4，sandbox pod）：
+        #   初始空盘 139648 块；原地改一点点后 139656 块（+4KB）—— 原地写，稀疏保持。
+        #   qemu-img convert -S 0   -> 16777224 块（~8G，撑满！当前 close 的 bug）
+        #   qemu-img convert 默认   -> 8440 块（丢太多，连 fs 元数据都可能被当零丢，危险）
+        #   qemu-img convert -S 4k  -> 8448 块（按 4k 丢全零簇，能省，但可能丢已分配的全零数据块）
+        #
+        # 所以：RAW -> RAW 且已是 raw 时，DIRECTLY 保留原文件（appliance 就是原地改的，稀疏天然保持），
+        # 不再 convert。只有格式需要变（qcow2->raw / raw->qcow2）才 convert，且用 -S 4k 安全稀疏，
+        # 绝不用 -S 0（那会撑满整盘）。
+        if format == "raw" and self.target_fmt == "raw" and self.target.resolve() != out.resolve():
+            # 原盘就是最终的稀疏 raw：直接稀疏拷贝（cp --sparse 保留洞，零重写）。
+            subprocess.run(["cp", "--sparse=always", str(self.target), str(out)], check=True)
+        elif format == "raw":
             tmp = out.with_suffix(out.suffix + ".tmp")
             conv = ["qemu-img", "convert", "-f", self.target_fmt, "-O", "raw"]
             if sparse:
-                conv += ["-S", "0"]
+                conv += ["-S", "4k"]  # 按 4k 丢全零簇；绝不用 -S 0
             subprocess.run(conv + [str(self.target), str(tmp)], check=True)
             tmp.rename(out)
-            if size_gib:
-                subprocess.run(["truncate", "-s", "%dG" % size_gib, str(out)], check=True)
         else:
             subprocess.run(["qemu-img", "convert", "-f", self.target_fmt, "-O", "qcow2", "-c",
                             str(self.target), str(out)], check=True)
+        # 表观大小固定到 size_gib（只改 st_size，稀疏保持；不写任何块）。
+        if size_gib and format == "raw":
+            subprocess.run(["truncate", "-s", "%dG" % size_gib, str(out)], check=True)
         if zstd:
             packed = out.with_name(out.name + ".zst")
             subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(out)],
