@@ -50,3 +50,27 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 ## 镜像
 
 `easyfsmod-debian` / `easyfsmod-freebsd` 由本仓库 CI 从 easyvm-microvm 的 `debian-minimal`/`freebsd-minimal` 盘启动、装入 easyvm-agent 与 fs 工具后重新发布到 ghcr。
+## 运行时镜像（开箱即用，无需宿主装 qemu）
+
+方案 2：镜像内置 `qemu-system-x86`、`qemu-img`、`easyfsmod`，以及 **debian appliance 盘 + 内核**
+（预置在 `/opt/easyfsmod/debian`，不联网拉）。已发布到 ghcr：
+
+```
+ghcr.io/easydev-org/easyfsmod:debian   # 也即 :latest
+```
+
+用法（目标盘用 -v 挂进来，每次编辑按需起一次 appliance、用完关；qemu 不常驻，因为块设备不能运行中热插拔）：
+
+```sh
+docker run --rm --device /dev/kvm \
+  -v "$PWD/disk.qcow2":/work/in.qcow2 \
+  -v "$PWD/out":/work/out \
+  ghcr.io/easydev-org/easyfsmod:debian \
+  --fs ext4 --source /work/in.qcow2 --output /work/out/out.raw \
+  --op 'ls /etc' --put ./motd:/etc/motd
+```
+
+需要宿主 `--device /dev/kvm`（无 KVM 则 QEMU 退 TCG，慢）。支持的 fs：ext4 / xfs / btrfs
+（btrfs 自动识别根子卷 `@`/`@root`，可直接处理已装系统的盘）。
+
+`easyfsmod` 本身是零 Python 依赖的库/CLI：appliance 盘和内核是**部署期提供**的本地文件，库不联网拉取。
