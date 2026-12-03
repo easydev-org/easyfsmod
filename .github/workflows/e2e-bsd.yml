@@ -32,6 +32,17 @@ jobs:
           sudo apt-get install -y qemu-system-x86 qemu-utils zstd
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
+      - name: 启用 KVM（无 /dev/kvm 或不可写则直接失败，禁止静默降级 TCG）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm 不存在——hosted runner 无嵌套虚拟化，无法 KVM"; exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          # 严格 kvm：打不开 /dev/kvm 就报错，绝不静默回退 TCG（TCG@5.75MHz 会超时 agent）
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          test -r /dev/kvm && test -w /dev/kvm && echo "KVM 可用：/dev/kvm"
       - name: 准备 freebsd appliance 盘+内核（本地）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |

@@ -41,7 +41,7 @@ class Editor:
                  appliance_disk: pathlib.Path | str | None = None,
                  append: str | None = None,
                  mount_point: str = MOUNT_POINT, mem_mib: int = 2048,
-                 accel: str | None = None, cpu: str = "max"):
+                 accel: str | None = None, cpu: str | None = None):
         self.work = pathlib.Path(work)
         self.fs = fs
         self.mount_point = mount_point

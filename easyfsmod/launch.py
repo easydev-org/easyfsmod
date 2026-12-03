@@ -33,7 +33,7 @@ class Appliance:
                  kernel: pathlib.Path | str, appliance_disk: pathlib.Path | str,
                  target: pathlib.Path | str, target_format: str = "qcow2",
                  append: str = "console=ttyS0 root=/dev/vda rw",
-                 mem_mib: int = 2048, smp: int = 4, cpu: str = "max",
+                 mem_mib: int = 2048, smp: int = 4, cpu: str | None = None,
                  accel: str | None = None, agent_token: str = "",
                  agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None,
                  machine: str | None = None):
@@ -57,18 +57,45 @@ class Appliance:
         self.host_port: int | None = None
 
     def _machine(self) -> str:
-        accel = self.accel or "kvm:tcg"
+        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
         return self.machine.replace("accel=kvm:tcg", "accel=" + accel)
+
+    def _cpu(self) -> str:
+        # `-cpu max` under KVM often fails (KVM wants `host` or a named model), and with
+        # `accel=kvm:tcg` that failure is SILENT: qemu falls back to TCG and the guest boots at
+        # ~5.75 MHz software-emulated speed. MEASURED in CI - FreeBSD then could not finish booting
+        # inside the 360s agent timeout, because the kernel is a WITNESS/INVARIANTS debug build.
+        # Default to `host` (valid under KVM, ignored by TCG), overridable via EASYFSMOD_CPU.
+        return self.cpu or os.environ.get("EASYFSMOD_CPU", "host")
+
+    def _check_accel(self) -> None:
+        """Fail LOUDLY when KVM is asked for but not usable, instead of silently emulating on TCG."""
+        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+        if "kvm" not in accel or "tcg" in accel:
+            return  # a fallback is explicitly allowed
+        kvm = "/dev/kvm"
+        if not os.path.exists(kvm):
+            raise SystemExit(
+                "easyfsmod: accel=kvm requested but %s does not exist. Running this microvm on TCG "
+                "is silently ~50-100x slower and WILL time out the agent wait; refusing to fall back. "
+                "Set EASYFSMOD_ACCEL=kvm:tcg to allow TCG explicitly." % kvm)
+        if not os.access(kvm, os.R_OK | os.W_OK):
+            raise SystemExit(
+                "easyfsmod: accel=kvm requested but %s is not accessible to uid %d. In CI a hosted "
+                "runner needs `sudo chmod 666 /dev/kvm` (or add the user to the kvm group) before "
+                "running. Set EASYFSMOD_ACCEL=kvm:tcg to allow TCG explicitly."
+                % (kvm, os.getuid()))
 
     def argv(self) -> list[str]:
         for p in (self.kernel, self.appliance_disk, self.target):
             if not p.exists():
                 raise SystemExit("easyfsmod: missing %s" % p)
         self.host_port = _free_port()
+        self._check_accel()
         return [
             "qemu-system-x86_64",
             "-machine", self._machine(),
-            "-cpu", self.cpu, "-smp", str(self.smp), "-m", str(self.mem_mib),
+            "-cpu", self._cpu(), "-smp", str(self.smp), "-m", str(self.mem_mib),
             "-serial", "file:%s" % self.console, "-display", "none",
             # /dev/vda - the appliance
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,

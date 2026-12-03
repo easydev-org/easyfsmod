@@ -73,25 +73,50 @@ def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
 
 
 def inject_freebsd(root: pathlib.Path, work: pathlib.Path) -> None:
-    """freebsd appliance 的 root tree：拷 agent + rc.local 启动（newfs/zfs/makefs 在 base）。"""
+    """freebsd appliance：拷 agent + 用标准 rc.d 服务在开机启动（rc.conf xxx_enable=YES）。
+
+    用 rc.d（和 sshd 同一机制），不用 rc.local——rc.local 在多用户末尾、时序不稳；rc.d 由 rc 按
+    rc.conf 的 enable 启动，可靠。agent 启动时 echo 到 console，便于诊断。
+    """
     binary = fetch_agent(work, "freebsd")
     bindst = root / AGENT_INSTALL.lstrip("/")
     bindst.parent.mkdir(parents=True, exist_ok=True)
     bindst.write_bytes(binary.read_bytes())
     bindst.chmod(0o755)
-    rc = root / "etc/rc.local"
-    prev = rc.read_text() if rc.exists() else "#!/bin/sh\n"
-    if "easyvm-agent" not in prev:
-        body = prev if prev.startswith("#!") else "#!/bin/sh\n" + prev
-        body += ("AGENT_PORT=%d %s -port %d >/var/log/easyvm-agent.log 2>&1 &\n"
-                 % (AGENT_PORT, AGENT_INSTALL, AGENT_PORT))
-        _write(rc, body, mode=0o755)
-    else:
-        _write(rc, prev, mode=0o755)
-    # 确保 rc 跑 rc.local（NetBSD 需 rc_local=YES；FreeBSD 只要可执行）。
+
+    rcscript = (
+        "#!/bin/sh\n"
+        "#\n"
+        "# PROVIDE: easyvm_agent\n"
+        "# REQUIRE: NETWORKING\n"
+        "# KEYWORD: shutdown\n"
+        "#\n"
+        ". /etc/rc.subr\n"
+        "name=\"easyvm_agent\"\n"
+        "rcvar=\"easyvm_agent_enable\"\n"
+        "\n"
+        ": ${easyvm_agent_enable:=\"NO\"}\n"
+        ": ${easyvm_agent_port:=\"%d\"}\n"
+        "\n"
+        "command=\"%s\"\n"
+        "command_args=\"-port ${easyvm_agent_port}\"\n"
+        "start_cmd=\"easyvm_agent_start\"\n"
+        "\n"
+        "easyvm_agent_start()\n"
+        "{\n"
+        "    echo \"easyvm-agent: starting port ${easyvm_agent_port}\" > /dev/console\n"
+        "    AGENT_PORT=\"${easyvm_agent_port}\" /usr/sbin/daemon -f -p /var/run/easyvm_agent.pid \\\n"
+        "        -o /var/log/easyvm-agent.log ${command} ${command_args}\n"
+        "}\n"
+        "\n"
+        "load_rc_config $name\n"
+        "run_rc_command \"$1\"\n" % (AGENT_PORT, AGENT_INSTALL))
+    rcd = root / "usr/local/etc/rc.d/easyvm_agent"
+    _write(rcd, rcscript, mode=0o755)
+
     rcc = root / "etc/rc.conf"
     t = rcc.read_text() if rcc.exists() else ""
-    if 'rc_local="YES"' not in t and "rc_local=YES" not in t:
+    if "easyvm_agent_enable" not in t:
         rcc.parent.mkdir(parents=True, exist_ok=True)
-        rcc.write_text(t + '\nrc_local="YES"\n')
-    print("agent_inject: freebsd 已装 agent（rc.local）", flush=True)
+        rcc.write_text(t + '\neasyvm_agent_enable="YES"\n')
+    print("agent_inject: freebsd 已装 rc.d 服务 easyvm_agent（rc.conf 启用）", flush=True)
