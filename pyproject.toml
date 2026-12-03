@@ -7,9 +7,9 @@ name = "easyfsmod"
 version = "0.1.0"
 description = "Edit a disk image's filesystem from the host by driving an appliance microvm's HTTP agent."
 requires-python = ">=3.11"
-# easyvm-client supplies the ghcr pull (Registry) for the appliance images. Nothing else: qemu and
-# qemu-img are SYSTEM dependencies (like libguestfs depends on the system qemu), not pip packages.
-dependencies = ["easyvm-client"]
+# 无 Python 运行时依赖：appliance 盘/内核是部署期提供的本地文件（运行时镜像内置），easyfsmod 不联网
+# 拉取、不依赖 easyvm-client。qemu/qemu-img 是系统依赖（像 libguestfs 依赖系统 qemu），不是 pip 包。
+dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

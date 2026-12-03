@@ -48,9 +48,9 @@ class Editor:
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         if kernel is None or appliance_disk is None or append is None:
-            from .images import image_for, pull
+            from .images import image_for, appliance_paths
             spec = image_for(fs)
-            raw, kpath = pull(spec["appliance"], self.work)
+            raw, kpath = appliance_paths(spec["appliance"], self.work)
             kernel = kernel or kpath
             appliance_disk = appliance_disk or raw
             append = append or spec["append"]

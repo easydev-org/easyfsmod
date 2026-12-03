@@ -22,14 +22,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         qemu-system-x86 qemu-utils zstd ca-certificates python3 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# easyfsmod（从本仓库源码装；CI 里在仓库根 build 这个镜像，COPY 源码）。
+# easyfsmod 无 Python 运行时依赖，直接装（不联网拉任何 Python 包）。
 WORKDIR /src
 COPY . /src
-RUN python3 -m pip install --break-system-packages --no-cache-dir . \
+RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps . \
     && rm -rf /src
 
 # 预置 debian appliance 盘 + 内核：构建时从 ghcr 拉好放进镜像（离线可用）。
-# CI 会把 easyfsmod-debian-disk.raw + vmlinuz 预下载到 build context 的 appliance/debian/。
+# CI 会把 easyfsmod-debian.raw + vmlinuz 预下载到 build context 的 appliance/debian/。
 COPY appliance/debian/ /opt/easyfsmod/debian/
 
 WORKDIR /work
