@@ -20,13 +20,21 @@ jobs:
   build-images:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # DEBIAN 构建要 mknod（device_nodes 造 /dev/null 等），裸 runner 非特权会 Operation not permitted。
+    # 用 easyvm-client 容器（root + 工具 + 能 mknod），与 microvm 的构建环境一致。
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW --cap-add MKNOD
     steps:
       - uses: actions/checkout@v4
       - name: 依赖（qemu-img/zstd/pip）—注意：构建离线，不需要 qemu-system 跑 guest
         run: |
           set -eu
-          sudo apt-get update
-          sudo apt-get install -y qemu-utils zstd parted e2fsprogs
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs bmake build-essential libarchive-dev libbz2-dev
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
 
