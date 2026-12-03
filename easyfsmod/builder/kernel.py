@@ -135,6 +135,10 @@ REQUIRED = [
     "CONFIG_SERIAL_8250=y",
     "CONFIG_SERIAL_8250_CONSOLE=y",
     "CONFIG_DEVTMPFS=y",
+    # 自动把 devtmpfs 挂到 /dev：内核识别到的每个块设备（含分区）都由内核自动建节点，无需 udev/mdev。
+    # MEASURED：只 DEVTMPFS=y 不够——kernel 不会自动挂载，/dev 是空目录，运行中新建的分区 /dev/vdbN
+    # 不存在（要 mknod）。DEVTMPFS_MOUNT=y 让内核在 init 前挂 devtmpfs，分区一被内核 scan 就出现节点。
+    "CONFIG_DEVTMPFS_MOUNT=y",
     "CONFIG_BLK_DEV_INITRD=y",
 ]
 
