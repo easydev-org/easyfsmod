@@ -308,8 +308,18 @@ def _phase1_install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path)
         def text_so_far():
             return "".join(buf)
 
-        # wait for the install prompt, then answer A + Enter OVER THE SERIAL CONSOLE.
-        _wait_serial(text_so_far, ["utoinstall"], 600)
+        # wait for the BOOTX64 `boot>` prompt (openbsd bootloader). Tell it to use the SERIAL console,
+        # then boot - otherwise bsd.rd runs on VGA and prints nothing to our serial socket.
+        _wait_serial(text_so_far, ["BOOTX64", "boot>"], 180)
+        ser.type("set tty com0"); ser.enter()
+        time.sleep(1)
+        ser.type("boot"); ser.enter()
+        say("PHASE1: bootloader set tty com0 + boot")
+        # now wait for the INSTALLER prompt over the serial console
+        try:
+            _wait_serial(text_so_far, ["utoinstall", "install>", "(I)nstall"], 600)
+        except Exception:  # noqa: BLE001
+            pass
         ser.write("A"); ser.enter()
         say("PHASE1: sent A + Enter over serial")
         deadline = time.time() + 2400
@@ -427,7 +437,7 @@ def _wait_serial(text_fn, needles, timeout: float) -> None:
     while time.time() < deadline:
         if any(n in text_fn() for n in needles):
             return
-        time.sleep(2)
+        time.sleep(0.3)
 
 
 def hostname_of() -> str:
