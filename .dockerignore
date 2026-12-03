@@ -6,4 +6,5 @@ img
 img2
 .easyfsmod
 examples
-# appliance/ 由 CI 在 build context 里填，但允许 COPY（不排除）
+# appliance/ 由 CI 在 build context 里填；Dockerfile 用精确 COPY（不用 `COPY . /src`），
+# 避免把 8GiB 稀疏盘随源码一起拷成一个层（否则盘会在镜像里出现两份）。

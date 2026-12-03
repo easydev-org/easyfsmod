@@ -29,8 +29,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # easyfsmod 无 Python 运行时依赖，直接装（不联网拉任何 Python 包）。
+# 只 COPY 源码（不含 appliance/）——用精确路径而不是 `COPY . /src`，否则 8GiB 稀疏盘会随源码
+# 被拷成一个层，最后 COPY appliance/ 再拷一次 → 镜像里两份盘（实测每个镜像两个 ~245MiB 层）。
 WORKDIR /src
-COPY . /src
+COPY pyproject.toml README.md ./
+COPY easyfsmod ./easyfsmod
 RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps . \
     && rm -rf /src
 
