@@ -45,6 +45,8 @@ class Editor:
         self.work = pathlib.Path(work)
         self.fs = fs
         self.mount_point = mount_point
+        from .images import image_for
+        self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         if kernel is None or appliance_disk is None or append is None:
@@ -88,10 +90,13 @@ class Editor:
     def start(self) -> "Editor":
         if self.target is None:
             raise SystemExit("easyfsmod: call open(<disk>) before start()")
+        # FreeBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0）；Linux 用 acpi=on。
+        machine = ("microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
+                   if self._appliance_name == "freebsd" else None)
         self.app = Appliance(self.work, kernel=self._kernel, appliance_disk=self._appliance_disk,
                              target=self.target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
-                             accel=self._accel, cpu=self._cpu)
+                             accel=self._accel, cpu=self._cpu, machine=machine)
         self.app.start()
         self.agent = self.app.agent()
         return self

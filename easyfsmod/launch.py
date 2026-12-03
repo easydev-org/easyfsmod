@@ -35,7 +35,8 @@ class Appliance:
                  append: str = "console=ttyS0 root=/dev/vda rw",
                  mem_mib: int = 2048, smp: int = 4, cpu: str = "max",
                  accel: str | None = None, agent_token: str = "",
-                 agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None):
+                 agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None,
+                 machine: str | None = None):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.kernel = pathlib.Path(kernel)
@@ -47,6 +48,7 @@ class Appliance:
         self.smp = smp
         self.cpu = cpu
         self.accel = accel
+        self.machine = machine or MACHINE
         self.agent_token = agent_token
         self.agent_port = agent_port
         self.extra = list(extra or ())
@@ -56,7 +58,7 @@ class Appliance:
 
     def _machine(self) -> str:
         accel = self.accel or "kvm:tcg"
-        return MACHINE.replace("accel=kvm:tcg", "accel=" + accel)
+        return self.machine.replace("accel=kvm:tcg", "accel=" + accel)
 
     def argv(self) -> list[str]:
         for p in (self.kernel, self.appliance_disk, self.target):
