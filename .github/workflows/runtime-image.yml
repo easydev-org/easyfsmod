@@ -59,8 +59,14 @@ jobs:
           d = pathlib.Path("appliance/debian")
           zst = d/"easyfsmod-debian.raw.zst"; target = d/"easyfsmod-debian.raw"
           if zst.exists():
-              subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
-              zst.unlink()
+              # MEASURED: oci.pull 会自动解压 `.zst` 但保留文件名，内容已是 raw；artifact 下载的才是真 zst。
+              # 用 magic 判断：28 b5 2f fd 才是 zstd，否则直接改名。
+              with open(zst,"rb") as f: magic=f.read(4)
+              if magic == b"\x28\xb5\x2f\xfd":
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              else:
+                  zst.rename(target)
           if not (d/"vmlinuz").exists():
               for cand in ("microvm-bzImage","vmlinuz"):
                   if (d/cand).exists(): (d/cand).rename(d/"vmlinuz"); break
@@ -116,8 +122,13 @@ jobs:
           d = pathlib.Path("appliance/freebsd")
           zst = d/"easyfsmod-freebsd.raw.zst"; target = d/"easyfsmod-freebsd.raw"
           if zst.exists():
-              subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
-              zst.unlink()
+              # 同 debian：oci.pull 已解压（保留 .zst 名），按 magic 判断。
+              with open(zst,"rb") as f: magic=f.read(4)
+              if magic == b"\x28\xb5\x2f\xfd":
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              else:
+                  zst.rename(target)
           if not (d/"kernel").exists():
               for cand in ("freebsd-kern.bin","kernel"):
                   if (d/cand).exists(): (d/cand).rename(d/"kernel"); break
