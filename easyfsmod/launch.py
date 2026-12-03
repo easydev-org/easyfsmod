@@ -79,6 +79,8 @@ class Appliance:
             "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
             "-device", "virtio-net-device,netdev=agentnet",
             "-kernel", str(self.kernel),
+            # FreeBSD 的 virtio 驱动需要 non-legacy MMIO（否则挂不到 vtbd0）；对 Linux 无害。
+            "-global", "virtio-mmio.force-legacy=false",
             "-append", self.append,
         ] + self.extra
 

@@ -22,9 +22,11 @@ IMAGES = {
     "ext4":  ("debian",  "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
     "xfs":   ("debian",  "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
     "btrfs": ("debian",  "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
-    "ufs":   ("freebsd", "kernel",  "console=ttyS0 root=/dev/vda rw"),
-    "ufs2":  ("freebsd", "kernel",  "console=ttyS0 root=/dev/vda rw"),
-    "zfs":   ("freebsd", "kernel",  "console=ttyS0 root=/dev/vda rw"),
+    # FreeBSD 用 PVH 内核直接启动，根用 vtbd0（virtio-blk 的 FreeBSD 名），控制台是 comconsole。
+    # （Linux 的 root=/dev/vda console=ttyS0 写法 FreeBSD 不认，会停在 mountroot> 提示符。）
+    "ufs":   ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
+    "ufs2":  ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
+    "zfs":   ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
 }
 
 
