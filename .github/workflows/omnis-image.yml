@@ -54,6 +54,11 @@ jobs:
           from easyvm.assets import push_many
           w=pathlib.Path("img-omnis")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          asyncio.run(push_many(reg, [("easyfsmod-omnis-disk", w/"omnis.raw.zst")]))
-          print("pushed omnis disk")
+          # 把 cloud vmdk 也镜像到 ghcr 一次（easyfsmod-omnios-cloud），之后 build 从 ghcr 拉，不再每次下 1.1GB。
+          assets=[("easyfsmod-omnis-disk", w/"omnis.raw.zst")]
+          vmdk=w/("omnios-"+os.environ.get("OMNIOS_VERSION","r151060")+".cloud.vmdk")
+          if vmdk.exists():
+              assets.append(("easyfsmod-omnios-cloud", vmdk))
+          asyncio.run(push_many(reg, assets))
+          print("pushed:", [a[0] for a in assets])
           PY

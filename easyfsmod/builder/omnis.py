@@ -159,12 +159,39 @@ def _agent_up(port: int) -> bool:
         return False
 
 
+def _ghcr_pull_vmdk(work: pathlib.Path, dest: pathlib.Path) -> bool:
+    """Try to fetch the mirrored cloud vmdk from ghcr (tag easyfsmod-omnios-cloud). False if absent."""
+    repo = os.environ.get("EASYFSMOD_PUBLISH_REPOSITORY", "easydev-org/easyfsmod")
+    token = os.environ.get("GITHUB_TOKEN", "")
+    try:
+        from easyvm.oci import Registry
+        reg = Registry("ghcr.io", repo, token=token)
+        got = pathlib.Path(reg.pull("easyfsmod-omnios-cloud", work / ("omnios-%s.cloud.vmdk" % VERSION)))
+    except Exception as e:  # noqa: BLE001
+        say("ghcr pull of easyfsmod-omnios-cloud failed/absent (%s); will download from vendor" %
+            str(e)[:120])
+        return False
+    if got.exists() and got.stat().st_size > 0:
+        if got != dest:
+            import shutil
+            shutil.move(str(got), str(dest))
+        say("cloud vmdk from ghcr cache: %d MiB" % (dest.stat().st_size >> 20))
+        return True
+    return False
+
+
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
 
-    # 1. the official installed image -> raw
-    vmdk = fetch(CLOUD_URL, work / ("omnios-%s.cloud.vmdk" % VERSION))
+    # 1. the official installed image -> raw. PREFER the ghcr mirror (avoids re-downloading 1.1 GiB
+    #    every run); fall back to the vendor URL only when the mirror is absent.
+    vmdk = work / ("omnios-%s.cloud.vmdk" % VERSION)
+    if not (vmdk.exists() and vmdk.stat().st_size > 0):
+        if not _ghcr_pull_vmdk(work, vmdk):
+            fetch(CLOUD_URL, vmdk)
+            say("NOTE: mirror this once with `push_many([('easyfsmod-omnios-cloud', vmdk)])` so later "
+                "runs pull it from ghcr instead of the vendor.")
     raw = work / "omnis.raw"
     if not raw.exists():
         run(["qemu-img", "convert", "-O", "raw", str(vmdk), str(raw)], step="vmdk->raw")
