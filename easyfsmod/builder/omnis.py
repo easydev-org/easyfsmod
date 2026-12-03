@@ -85,7 +85,7 @@ def _smf_manifest() -> str:
 """.format(agent=AGENT_INSTALL, port=AGENT_PORT)
 
 
-def _user_data(root_password: str, agent_url: str) -> str:
+def _user_data(root_password: str, agent_url: str, report_url: str) -> str:
     smf = _smf_manifest()
     smf_indented = "\n".join("      " + ln for ln in smf.splitlines())
     return """#cloud-config
@@ -101,27 +101,25 @@ write_files:
     content: |
 {smf}
 runcmd:
-  - echo "=== easyfsmod: cloud-init runcmd start ===" >> /dev/console
+  - exec 2>&1
   - mkdir -p /opt/easyfsmod/bin
   - /usr/bin/curl -sSL {agent_url} -o {agent} || /usr/bin/wget -q {agent_url} -O {agent}
   - chmod 0755 {agent}
-  - echo "=== easyfsmod: agent binary ===" >> /dev/console; ls -l {agent} >> /dev/console 2>&1
-  # 1) TEST THE BINARY DIRECTLY (proves it runs on illumos at all, independent of SMF)
-  - echo "=== easyfsmod: direct-launch test ===" >> /dev/console
-  - (AGENT_PORT={port} {agent} -port {port} >/var/log/easyvm-agent-direct.log 2>&1 &) ; sleep 4
-  - echo "direct log:" >> /dev/console; cat /var/log/easyvm-agent-direct.log >> /dev/console 2>&1
-  - "curl -s http://127.0.0.1:{port}/healthz >> /dev/console 2>&1 && echo DIRECT-HEALTH-OK >> /dev/console || echo DIRECT-HEALTH-FAIL >> /dev/console"
-  - pkill -f easyvm-agent || true
-  # 2) SMF IMPORT + ENABLE, with output to the console for diagnosis
-  - echo "=== easyfsmod: svccfg import ===" >> /dev/console
-  - /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml >> /dev/console 2>&1 || true
-  - /usr/sbin/svcadm enable site/easyvm-agent:default >> /dev/console 2>&1 || true
-  - sleep 3
-  - echo "=== easyfsmod: svcs -xv ===" >> /dev/console; /usr/sbin/svcs -xv site/easyvm-agent >> /dev/console 2>&1 || true
-  - cat /var/svc/log/site-easyvm-agent:default.log >> /dev/console 2>&1 || true
-  - echo "=== easyfsmod: cloud-init runcmd done ===" >> /dev/console
+  - D=/tmp/diag; : > $D
+  - echo "== agent binary ==" >> $D; ls -l {agent} >> $D 2>&1; file {agent} >> $D 2>&1 || true
+  - echo "== agent -h (does the binary RUN on illumos?) ==" >> $D; {agent} -h >> $D 2>&1; echo "rc=$?" >> $D
+  - echo "== direct launch test ==" >> $D; (AGENT_PORT={port} {agent} -port {port} >/tmp/agent-direct.log 2>&1 &) ; sleep 5
+  - /usr/bin/curl -s http://127.0.0.1:{port}/healthz >> $D 2>&1 && echo "DIRECT-HEALTH-OK" >> $D || echo "DIRECT-HEALTH-FAIL" >> $D
+  - echo "== agent-direct.log ==" >> $D; cat /tmp/agent-direct.log >> $D 2>&1
+  - pkill -f easyvm-agent >> $D 2>&1 || true
+  - echo "== svccfg import ==" >> $D; /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml >> $D 2>&1; echo "rc=$?" >> $D
+  - /usr/sbin/svcadm enable site/easyvm-agent:default >> $D 2>&1 || true; sleep 3
+  - echo "== svcs -xv ==" >> $D; /usr/sbin/svcs -xv site/easyvm-agent >> $D 2>&1 || true
+  - cat /var/svc/log/site-easyvm-agent:default.log >> $D 2>&1 || true
+  # DETERMINISTIC REPORT-BACK: POST the whole diagnostic to the host, which logs it into CI output.
+  - /usr/bin/curl -s -X POST --data-binary @$D {report_url} || /usr/bin/wget -q -O /dev/null --post-file=$D {report_url} || true
 """.format(pw=root_password, smf=smf_indented, agent_url=agent_url, agent=AGENT_INSTALL,
-           port=AGENT_PORT)
+           port=AGENT_PORT, report_url=report_url)
 
 
 def _build_seed(work: pathlib.Path, user_data: str) -> pathlib.Path:
@@ -179,17 +177,33 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     fetch(AGENT_URL, httpdir / "easyvm-agent")
     agent_url = "http://10.0.2.2:%d/easyvm-agent" % http_port
 
-    # 3. NoCloud seed (root password + agent install + SMF service)
+    # 3. NoCloud seed (root password + agent install + SMF service + report-back URL)
     root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")
-    seed = _build_seed(work, _user_data(root_pw, agent_url))
+    report_url = "http://10.0.2.2:%d/report" % http_port
+    seed = _build_seed(work, _user_data(root_pw, agent_url, report_url))
 
     import http.server
     import socketserver
     import threading
-    handler_cls = type("H", (http.server.SimpleHTTPRequestHandler,),
-                       {"__init__": lambda self, *a, **k: http.server.SimpleHTTPRequestHandler.__init__(
-                           self, *a, directory=str(httpdir), **k)})
-    httpd = socketserver.TCPServer(("127.0.0.1", http_port), handler_cls)
+    diag_out = work / "guest-diag.txt"
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(httpdir), **k)
+
+        def do_POST(self):                      # guest POSTs its diagnostic here
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n)
+            diag_out.write_bytes(body)
+            say("!!!! guest report received (%d bytes) -> %s" % (len(body), diag_out))
+            print("----- GUEST DIAG -----\n" + body.decode(errors="replace") + "\n----- END -----",
+                  flush=True)
+            self.send_response(200); self.end_headers()
+
+        def log_message(self, *a):              # quieter, but keep GETs of the agent visible
+            say("%s %s" % (self.command, self.path))
+
+    httpd = socketserver.TCPServer(("127.0.0.1", http_port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     say("serving agent at 127.0.0.1:%d (guest sees 10.0.2.2:%d)" % (http_port, http_port))
 
