@@ -197,19 +197,16 @@ class Editor:
             st, out = self.run("for d in %s; do [ -e \"$d\" ] && echo \"$d\"; done" % " ".join(cand))
             return [t for t in out.split() if t.startswith(base)]
         disk = base.lstrip("/dev/")   # vdb
-        # 强制内核重读分区表并让内核/工具创建分区节点。attached 的整盘可能没自动扫分区（尤其换了大小
-        # 或刚写入 GPT 时）；partprobe/blockdev/partx/kpartx 依次尝试，成功的那个即可。
+        # 关键：appliance 里没有 udev/mdev 自动建分区设备节点——/proc/partitions 里 vdb1/vdb2 明明在，
+        # 但 /dev/vdb1 不存在（MEASURED）。所以先按 /proc/partitions 的 major:minor 手动 mknod 出来。
         self.run(
-            "udevadm settle 2>/dev/null; "
-            "partprobe %s 2>/dev/null; "
-            "blockdev --rereadpt %s 2>/dev/null; "
-            "partx -u %s 2>/dev/null; "
-            "partx -a %s 2>/dev/null; "
-            "true" % (base, base, base, base))
-        # 只返回真实存在的分区：先看 /dev/<disk>N，再看 kpartx 的 /dev/mapper/<disk>NpM。
+            "awk -v d=%s '$4 ~ (\"^\" d \"[0-9]+$\") {print $1, $2, $4}' /proc/partitions | "
+            "while read maj min name; do "
+            "  [ -e /dev/$name ] || mknod /dev/$name b $maj $min; "
+            "done; true" % disk)
+        # 只返回真实存在的分区（mknod 后应已在）。
         st, out = self.run(
-            "for d in /dev/%s[0-9]* /dev/mapper/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done"
-            % (disk, disk))
+            "for d in /dev/%s[0-9]*; do [ -e \"$d\" ] && echo \"$d\"; done" % disk)
         names = [t.strip() for t in out.split() if t.strip()]
         return sorted(set(names), key=lambda s: (len(s), s))
 
