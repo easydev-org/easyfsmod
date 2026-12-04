@@ -43,7 +43,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EASYFSMOD_APPLIANCE_DIR: /tmp/e
-          EASYFSMOD_MACOS_BOOT_SECONDS: "720"
+          EASYFSMOD_MACOS_BOOT_SECONDS: "2400"
         run: |
           set -eu
           mkdir -p /tmp/e && cd /tmp/e

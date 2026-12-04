@@ -89,7 +89,7 @@ class Editor:
         if self._appliance_name == "macos" and mem_mib == 2048:
             # Recovery wants more than a BSD appliance; easyvm-macos boots Sonoma Recovery with 12 GiB.
             # 2048 is the shared default, so lift it only for macOS unless the caller chose otherwise.
-            self._mem = 12288
+            self._mem = 8192
         # 目标盘在 guest 里的设备名：Linux vda/vdb（根占 vda，目标 vdb）；FreeBSD vtbd0/vtbd1；
         # NetBSD ld0/ld1（根占 ld0，目标第二个 virtio-blk = ld1）。用错名字 mkfs/mount 会找不到设备。
         self._device = device or {
