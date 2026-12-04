@@ -202,8 +202,6 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     from .agent_inject import inject_netbsd
     inject_netbsd(root, work)
 
-    from ..slim import slim_and_report
-    slim_and_report(root, "netbsd")
 
     # the FreeBSD toolchain's makefs (UFS2 at SBLOCK_UFS2; NetBSD's kernel understands it).
     from .freebsd import _freebsd_makefs, _check_ufs2_superblock
