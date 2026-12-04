@@ -108,6 +108,11 @@ CONFIG_UDF_FS=y
 CONFIG_PARTITION_ADVANCED=y
 CONFIG_EFI_PARTITION=y
 CONFIG_MSDOS_PARTITION=y
+# = virtio-mmio 设备发现：qemu `-kernel` 直启时会把每个 virtio-mmio 设备的地址/IRQ 追加到内核
+# cmdline（microvm_fix_kernel_cmdline，auto-kernel-cmdline 默认开）。但内核必须编了这个选项才会
+# 解析 cmdline 里的 `virtio_mmio.device=`。开了它，appliance 不再只能靠 ACPI 发现 virtio 盘/网，
+# acpi=off 也能用（与 firecracker 的直启做法一致）。
+CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
 """
 
 REQUIRED = [
@@ -130,6 +135,8 @@ REQUIRED = [
     # 分区盘支持在内核侧必须：GPT(EFI) 与 MBR 分区表解析都内建，qemu 挂的分区盘才能被认。
     "CONFIG_EFI_PARTITION=y",
     "CONFIG_MSDOS_PARTITION=y",
+    # virtio-mmio 从 kernel cmdline 发现（qemu -kernel 直启会 append virtio_mmio.device=）。
+    "CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y",
 ]
 # 注意：基线是零模块（=m:0），initramfs 不参与挂根；这里不再强制 BLK_DEV_INITRD。
 
