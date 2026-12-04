@@ -75,6 +75,7 @@ class Appliance:
         self.host_port: int | None = None
         self._qmp = None
         self._httpd = None
+        self._qemu_log = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -218,15 +219,16 @@ class Appliance:
             # OpenCore: a small virtio disk the firmware boots first.
             "-drive", "file=%s,format=raw,if=none,id=oc" % a["boot.img"],
             "-device", "virtio-blk-pci,drive=oc,bootindex=0",
+            # xhci must be defined BEFORE the usb-* devices that sit on bus xhci.0.
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-kbd,bus=xhci.0",
+            "-device", "usb-tablet,bus=xhci.0",
             # the patched Recovery as a read-only USB disk.
             "-drive", "file=%s,media=disk,if=none,id=rec,readonly=on" % a["recovery.dmg"],
             "-device", "usb-storage,bus=xhci.0,drive=rec",
             # the TARGET APFS disk we edit.
             "-drive", "file=%s,if=none,format=%s,id=target" % (self.target, self.target_format),
             "-device", "virtio-blk-pci,drive=target,bootindex=1",
-            "-device", "qemu-xhci,id=xhci",
-            "-device", "usb-tablet,bus=xhci.0",
-            "-device", "usb-kbd,bus=xhci.0",
             "-global", "ICH9-LPC.disable_s3=1",
             "-global", "ICH9-LPC.disable_s4=1",
             "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
@@ -286,7 +288,13 @@ class Appliance:
             os.unlink(self.qmp_path)
         except FileNotFoundError:
             pass
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        if self.boot_mode == "macos":
+            # qemu's own error output (bad -device ordering, missing KVM, etc.) otherwise vanishes into
+            # DEVNULL; keep it so a boot that dies in one second is diagnosable.
+            self._qemu_log = open(self.work / "qemu-macos.stderr", "wb")
+            self.proc = subprocess.Popen(cmd, stdout=self._qemu_log, stderr=subprocess.STDOUT)
+        else:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         if not wait_agent:
             # installer/console-driven boot: no agent yet. Wait for the qmp socket only.
             self._wait_qmp(timeout=30)
@@ -294,14 +302,28 @@ class Appliance:
         deadline = time.time() + agent_timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                raise SystemExit("easyfsmod: qemu exited early (%d).\n%s"
-                                 % (self.proc.returncode, self._console_tail()))
+                detail = ""
+                if self._qemu_log is not None:
+                    try:
+                        self._qemu_log.flush()
+                        detail = "\n-- qemu stderr --\n" + (self.work / "qemu-macos.stderr").read_text(errors="replace")[-2000:]
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise SystemExit("easyfsmod: qemu exited early (%d).%s\n%s"
+                                 % (self.proc.returncode, detail, self._console_tail()))
             if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
                 return self
             time.sleep(2)
         self.stop()
-        raise SystemExit("easyfsmod: agent never answered on :%d (%.0fs).\n%s"
-                         % (self.host_port, agent_timeout, self._console_tail()))
+        detail = ""
+        if self._qemu_log is not None:
+            try:
+                self._qemu_log.flush()
+                detail = "\n-- qemu stderr --\n" + (self.work / "qemu-macos.stderr").read_text(errors="replace")[-2000:]
+            except Exception:  # noqa: BLE001
+                pass
+        raise SystemExit("easyfsmod: agent never answered on :%d (%.0fs).%s\n%s"
+                         % (self.host_port, agent_timeout, detail, self._console_tail()))
 
     # ------------------------------------------------------------------ QMP (console control)
 
@@ -393,6 +415,12 @@ class Appliance:
             except Exception:  # noqa: BLE001
                 pass
             self._httpd = None
+        if self._qemu_log is not None:
+            try:
+                self._qemu_log.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._qemu_log = None
         # 确认端口释放：给 OS 一点时间回收监听 socket，避免下一个实例 bind 同一端口失败。
         self.proc = None
         import time as _t
