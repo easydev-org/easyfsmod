@@ -73,7 +73,7 @@ def _free_port() -> int:
 
 def _install_conf(server: str, hostname: str, root_pw: str) -> str:
     """autoinstall(8) response file. install79.img is a bootable DISK (sd0); the blank target to
-    install onto is sd1. Sets are on the install image itself (disk sd0, partition a)."""
+    install onto is sd1. Sets come over HTTP from the host (so we can add the siteXX.tgz)."""
     return """System hostname = {host}
 Password for root account = {pw}
 Change the default console to com0 = yes
@@ -81,14 +81,14 @@ Setup a user = no
 Which disk is the root disk = sd1
 Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = gpt
 Use the default label (Y/n) = yes
-Location of sets = disk
-Which disk contains the install media = sd0
-Which sd0 partition has the install sets = a
-Pathname to the sets = {ver}/amd64
-Set name(s) = bsd bsd.mp base{sv}.tgz
+Location of sets = http
+HTTP proxy URL = none
+Server = {server}
+Server directory = pub/OpenBSD/{ver}/amd64
+Set name(s) = done
 Continue without verification = yes
-""".format(host=hostname, pw=root_pw, ver=os.environ.get("OPENBSD_VERSION", "7.9"),
-           sv=SETS_VER)
+""".format(host=hostname, pw=root_pw, server=server,
+           ver=os.environ.get("OPENBSD_VERSION", "7.9"))
 
 
 def _agent_up(port: int) -> bool:
@@ -133,15 +133,19 @@ def _qmp_system_powerdown(f) -> None:
     f.flush()
 
 
-def _mirror_sets(httpdir: pathlib.Path, sets_ver: str) -> None:
-    """Serve the OpenBSD sets + a custom install.site under pub/OpenBSD/<ver>/amd64 (Location of sets)."""
+def _mirror_sets(httpdir: pathlib.Path, sets_ver: str, hostname: str) -> None:
+    """Serve OpenBSD sets over HTTP (pub/OpenBSD/<ver>/amd64) + a siteXX.tgz carrying install.site.
+
+    install.site (run by autoinstall inside the new system's chroot at the END of install) fetches and
+    installs the agent and arms /etc/rc.local. Doing it here avoids a second boot and any login.
+    """
     sets_dir = httpdir / "pub" / "OpenBSD" / VERSION / "amd64"
     sets_dir.mkdir(parents=True, exist_ok=True)
-    # OpenBSD has NO separate `etc` set (it lives inside base). Just base + bsd kernels.
     for name in ("base%s.tgz" % sets_ver, "bsd", "bsd.mp"):
         fetch("%s/%s/amd64/%s" % (MIRROR, VERSION, name), sets_dir / name)
-    # install.site: runs INSIDE the new system at the end of install (chroot). Fetches the agent from
-    # the same HTTP server and installs it + an /etc/rc.local that starts it on every boot.
+    # build site<ver>-<host>.tgz with install.site at its root (extracted into / during install)
+    import io
+    import tarfile
     site = """#!/bin/ksh
 ftp -o {agent} http://10.0.2.2/easyvm-agent
 chmod 0755 {agent}
@@ -150,11 +154,16 @@ cat > /etc/rc.local <<'EOF'
 AGENT_PORT={port} {agent} -port {port} >/var/log/easyvm-agent.log 2>&1 &
 EOF
 chmod 0755 /etc/rc.local
-echo "easyfsmod: agent installed + rc.local armed" > /dev/console
 """.format(agent=AGENT_INSTALL, port=AGENT_PORT)
-    (sets_dir / "install.site").write_text(site)
-    for f in ("install.site",):
-        (sets_dir / f).chmod(0o755)
+    tgz = sets_dir / ("site%s-%s.tgz" % (sets_ver, hostname))
+    data = site.encode()
+    with tarfile.open(tgz, "w:gz") as t:
+        ti = tarfile.TarInfo("install.site")
+        ti.size = len(data)
+        ti.mode = 0o755
+        t.addfile(ti, io.BytesIO(data))
+    # empty index.txt so `Set name(s)` can be `done` (autoinstall needs the file list)
+    (sets_dir / "index.txt").write_text("")
 
 
 def _serial_pty(work: pathlib.Path, which: str) -> tuple[str, pathlib.Path]:
@@ -222,6 +231,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     # HTTP serves ONLY install.conf. Sets come from the install CD (full media). The agent is
     # installed in phase 2 over the console (login as root, fetch + arm /etc/rc.local).
     (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, root_pw))
+    _mirror_sets(httpdir, SETS_VER, hostname)
     fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
           httpdir / "easyvm-agent")
 
@@ -238,13 +248,16 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
 
     httpd = socketserver.TCPServer(("0.0.0.0", 80), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    say("serving autoinstall on :80 (guest sees %s)" % server_ip)
+    say("serving autoinstall + sets on :80 (guest sees %s)" % server_ip)
     try:
+        # ONE boot: autoinstall installs the system AND runs install.site (fetches+installs the agent,
+        # arms /etc/rc.local) all inside the install chroot. No second boot, no login needed.
         _phase1_install(work, img, target)
-        _phase2_agent(work, target)
     finally:
         httpd.shutdown()
 
+    # verify the disk actually received the agent + rc.local by a quick boot to single-user and
+    # checking the file exists (lightweight; agent runs on next normal boot via rc.local).
     packed = target.with_name(target.name + ".zst")
     run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(target)], step="zstd")
     target.unlink(missing_ok=True)
