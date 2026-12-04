@@ -1,0 +1,122 @@
+name: openbsd-bootstrap-poc
+
+# POC: 用已有的 easyfsmod-openbsd appliance 的 OpenBSD 工具，对一张空白盘“自举”出可启动的
+# OpenBSD 盘（fdisk -gy + disklabel + newfs + tar base79 + installboot -p），然后独立二启验证 agent。
+# 通过 => 未来可把 OpenBSD appliance 构建从“跑 ISO autoinstall”改为“appliance 自举拼盘”。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  poc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + OVMF + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: KVM + OVMF（可写）
+        run: |
+          set -eu
+          [ -e /dev/kvm ] || { echo "::error::no /dev/kvm"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          chmod 644 /tmp/OVMF_CODE.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 准备 openbsd appliance（母蛋）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/openbsd
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/openbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-openbsd-disk", d/"easyfsmod-openbsd.raw.zst"))
+          t=d/"easyfsmod-openbsd.raw"
+          if open(got,"rb").read(4)==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got!=t: got.rename(t)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 自举一张新 OpenBSD 盘（appliance 跑 fdisk/disklabel/newfs/tar/installboot）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess, time
+          from easyfsmod import Editor
+          newdisk = "/tmp/e/new.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",newdisk,"1G"],check=True)
+          with Editor("/tmp/e", fs="openbsd-ffs") as ed:
+              ed.open(newdisk)
+              dev = ed._device            # /dev/sd1
+              rd  = "/dev/rsd1"
+              def run(c, what, t=1200):
+                  code,out = ed.run(c, timeout=t)
+                  print("=== %s (rc=%d) ===\n%s" % (what, code, out[-1500:]))
+                  assert code==0, "%s failed: %s" % (what, out[-800:])
+                  return out
+              run("fdisk -gy -i 0 %s" % dev, "fdisk -gy (GPT)")
+              run("disklabel -w -A %sc auto" % rd, "disklabel")
+              run("newfs /dev/rsd1a", "newfs root")
+              run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
+              # 在 guest 内下载 base79（appliance 有 user-net）
+              run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/base79.tgz",
+                  "fetch base79", t=1800)
+              run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base79", t=1800)
+              # appliance 自己就有 agent（/usr/local/bin/easyvm-agent），拷进新盘
+              run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
+              run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
+              run("printf '#!/bin/sh\\nAGENT_PORT=47590 /usr/local/bin/easyvm-agent -port 47590 >/var/log/easyvm-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; chmod 755 /mnt/nb/etc/rc.local", "rc.local")
+              run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easyvm-agent", "verify files")
+              run("sync; umount /mnt/nb", "umount")
+              run("installboot -p %sc" % rd, "installboot -p (GPT/EFI)")
+              ed.close("/tmp/e/new.raw", format="raw", size_gib=1)
+          print("bootstrap disk built")
+          PY
+      - name: 独立二启新盘验证 agent
+        env:
+          EASYFSMOD_OVMF_CODE: /tmp/OVMF_CODE.fd
+          EASYFSMOD_OVMF_VARS: /tmp/OVMF_VARS.fd
+          EASYFSMOD_ACCEL: kvm
+          EASYFSMOD_CPU: host
+        run: |
+          set -eu
+          cd /tmp/e
+          # 把 new.raw 当“appliance”单盘 + 一个 dummy 目标，用固件引导它，等 agent
+          python3 - <<'PY'
+          import os, pathlib, subprocess, time, urllib.request
+          from easyfsmod.launch import Appliance
+          work = pathlib.Path("/tmp/e/boot2"); work.mkdir(exist_ok=True)
+          import shutil
+          vsrc=os.environ["EASYFSMOD_OVMF_VARS"]; v=work/"v.fd"; shutil.copy2(vsrc,v)
+          # target 也放一个空盘（boot 时不需要）
+          tgt=work/"t.qcow2"; subprocess.run(["qemu-img","create","-f","qcow2",str(tgt),"64M"],check=True)
+          app=Appliance(work, kernel=None, appliance_disk="/tmp/e/new.raw", target=tgt,
+                        machine="q35,accel=kvm,vmport=off", boot_mode="firmware",
+                        ovmf_code=os.environ["EASYFSMOD_OVMF_CODE"], ovmf_vars=str(v),
+                        agent_port=47590)
+          try:
+              app.start(agent_timeout=300)
+              print("BOOT2: agent answered on new self-bootstrapped disk!")
+          finally:
+              app.stop()
+          PY
