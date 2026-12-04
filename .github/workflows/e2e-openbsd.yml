@@ -69,10 +69,7 @@ jobs:
           target = "/tmp/e/target.qcow2"
           subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
           with Editor("/tmp/e", fs="openbsd-ffs") as ed:
-              ed.open(target)
-              code,out = ed.run("sysctl hw.disknames; echo ---; disklabel -w -A /dev/rsd1 auto 2>&1; echo rc=$?; echo ---; ls /dev/rsd1* 2>&1")
-              print("=== diag rc=%d ===\n%s" % (code, out))
-              ed.mkfs()          # disklabel -w -A /dev/rsd1 auto; newfs /dev/rsd1a
+              ed.open(target).mkfs()          # disklabel -w -A /dev/rsd1c auto; newfs /dev/rsd1a
               ed.mount()                      # mount /dev/sd1a /mnt
               ed.write("/hello.txt", "EASYFSMOD-OPENBSD-OK")
               got = ed.read("/hello.txt").decode()

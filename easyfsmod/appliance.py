@@ -83,8 +83,9 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # OpenBSD newfs needs a disklabel (4.2BSD partition). `disklabel -w -A` writes a default label
         # (partition 'a' = whole disk); then newfs the raw 'a' partition. `device` is /dev/sdN ->
         # raw whole disk /dev/rsdN.
-        rsd = device.replace("/dev/sd", "/dev/rsd")
-        # 写默认 disklabel（a=整盘），再 newfs 分区 a。不吞 disklabel 的报错，便于定位。
-        return ("disklabel -w -A %s auto || disklabel -w %s auto; "
-                "newfs%s %sa%s" % (rsd, rsd, lab, rsd, x))
+        # OpenBSD: the whole-disk raw node /dev/rsdN does not exist for a label-less disk; the 'c'
+        # partition (/dev/rsdNc) is the whole disk. Write a default label via 'c', then newfs 'a'.
+        rsdc = device.replace("/dev/sd", "/dev/rsd") + "c"   # /dev/sd1 -> /dev/rsd1c
+        rsda = device.replace("/dev/sd", "/dev/rsd") + "a"   # /dev/sd1 -> /dev/rsd1a
+        return ("disklabel -w -A %s auto; newfs%s %s%s" % (rsdc, lab, rsda, x))
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)
