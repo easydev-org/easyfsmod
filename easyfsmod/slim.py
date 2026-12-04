@@ -45,8 +45,10 @@ REMOVALS = [
     "usr/share/vim", "usr/share/nano", "usr/share/emacs", "usr/lib/emacs",
     # --- test suites, games, headers, debug symbols ---------------------------------------
     "usr/tests", "usr/games", "usr/include", "usr/lib/debug", "usr/lib/games",
-    # --- device manager (no udev in the appliance; editor mknods what it needs) -----------
-    "usr/lib/udev", "lib/udev", "etc/udev",
+    # --- device manager: KEPT. MEASURED (run 47352800401): removing /usr/lib/udev also removes
+    #     systemd-udevd, and then `/dev/ttyS0` is never created -> systemd blocks 90s on
+    #     dev-ttyS0.device and serial-getty fails; the agent's world is not there. The appliance HAS
+    #     to let udev populate /dev. So udev stays (it is ~23 MiB and load-bearing). ----
     # --- package-manager caches: the runtime `apt-get install` re-fetches `update` first, so the
     #     published disk carries NONE of this (dpkg's own database is kept so apt still works) --------
     "var/lib/apt/lists", "var/cache/apt", "var/cache/debconf",
