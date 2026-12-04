@@ -33,7 +33,7 @@ AGENT_INSTALL = "/opt/easyfsmod/bin/easyvm-agent"
 
 
 def say(msg: str) -> None:
-    print("omnis: %s" % msg, flush=True)
+    print("omnios: %s" % msg, flush=True)
 
 
 def fetch(url: str, dest: pathlib.Path) -> pathlib.Path:
@@ -89,7 +89,7 @@ def _user_data(root_password: str, agent_url: str, report_url: str) -> str:
     smf = _smf_manifest()
     smf_indented = "\n".join("      " + ln for ln in smf.splitlines())
     return """#cloud-config
-hostname: easyfsmod-omnis
+hostname: easyfsmod-omnios
 chpasswd:
   expire: false
   list: |
@@ -129,7 +129,7 @@ def _build_seed(work: pathlib.Path, user_data: str) -> pathlib.Path:
     seed_dir.mkdir(parents=True, exist_ok=True)
     (seed_dir / "user-data").write_text(user_data)
     (seed_dir / "meta-data").write_text(
-        "instance-id: easyfsmod-omnis\nlocal-hostname: easyfsmod-omnis\n")
+        "instance-id: easyfsmod-omnios\nlocal-hostname: easyfsmod-omnios\n")
     iso = work / "seed.iso"
     for tool, mk in (("xorriso", "xorriso"), ("genisoimage", None), ("mkisofs", None)):
         if subprocess.run(["sh", "-c", "command -v " + tool], capture_output=True).returncode != 0:
@@ -194,7 +194,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             fetch(CLOUD_URL, vmdk)
             say("NOTE: mirror this once with `push_many([('easyfsmod-omnios-cloud', vmdk)])` so later "
                 "runs pull it from ghcr instead of the vendor.")
-    raw = work / "omnis.raw"
+    raw = work / "omnios.raw"
     if not raw.exists():
         run(["qemu-img", "convert", "-O", "raw", str(vmdk), str(raw)], step="vmdk->raw")
     say("raw: %.0f MiB apparent" % (raw.stat().st_size / 1048576))
@@ -271,14 +271,14 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         deadline = time.time() + 2400   # first cloud-init boot can be slow
         while time.time() < deadline:
             if proc.poll() is not None:
-                raise SystemExit("omnis: qemu exited early (%d)" % proc.returncode)
+                raise SystemExit("omnios: qemu exited early (%d)" % proc.returncode)
             if _agent_up(host_port):
                 say("agent answered - cloud-init installed it")
                 break
             time.sleep(5)
         else:
             tail = (work / "console.log").read_text(errors="replace")[-3000:]
-            raise SystemExit("omnis: agent never answered within 2400s\n%s" % tail)
+            raise SystemExit("omnios: agent never answered within 2400s\n%s" % tail)
         # Verify the SMF service (autostart on reboot), not just the direct-run agent. The guest's
         # runcmd POSTs a report; if it does not prove SMF started the agent, this appliance would
         # come up WITHOUT an agent on the next boot - refuse to publish that.
@@ -291,7 +291,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         else:
             rep = diag_out.read_text(errors="replace") if diag_out.exists() else "(no report)"
             raise SystemExit(
-                "omnis: the guest did not prove SMF autostart (no SMF-HEALTH-OK in report). The disk "
+                "omnios: the guest did not prove SMF autostart (no SMF-HEALTH-OK in report). The disk "
                 "would boot WITHOUT an agent. SMF manifest/import still wrong:\n%s" % rep[-2500:])
         # power off gently via the agent, then reap
         try:

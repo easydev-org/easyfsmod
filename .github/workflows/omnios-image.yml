@@ -1,7 +1,7 @@
-name: omnis-image
+name: omnios-image
 
 # 构建并发布 illumos(OmniOS) appliance：从官方 cloud vmdk 启动一次 + cloud-init 注入 agent，固化盘。
-#   easyfsmod-omnis-disk   已装好系统 + easyvm-agent(SMF) 的 illumos 盘（无 kernel，q35+OVMF 自引导）
+#   easyfsmod-omnios-disk   已装好系统 + easyvm-agent(SMF) 的 illumos 盘（无 kernel，q35+OVMF 自引导）
 # 只手动触发。需要 q35 + OVMF（runner 自带 /usr/share/OVMF）。
 
 on:
@@ -12,7 +12,7 @@ permissions:
   packages: write
 
 jobs:
-  build-omnis:
+  build-omnios:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -38,11 +38,11 @@ jobs:
           EASYFSMOD_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
         run: |
           set -eu
-          EASYVM_WORK="$PWD/img-omnis" python3 -c "
+          EASYVM_WORK="$PWD/img-omnios" python3 -c "
           import os, pathlib, sys
           sys.path.insert(0, '.')
-          from easyfsmod.builder import omnis
-          omnis.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
+          from easyfsmod.builder import omnios
+          omnios.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
           "
       - name: 推 OmniOS 盘
         env: { GITHUB_TOKEN: "${{ github.token }}" }
@@ -52,10 +52,10 @@ jobs:
           import os, pathlib, asyncio
           from easyvm.oci import Registry
           from easyvm.assets import push_many
-          w=pathlib.Path("img-omnis")
+          w=pathlib.Path("img-omnios")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           # 把 cloud vmdk 也镜像到 ghcr 一次（easyfsmod-omnios-cloud），之后 build 从 ghcr 拉，不再每次下 1.1GB。
-          assets=[("easyfsmod-omnis-disk", w/"omnis.raw.zst")]
+          assets=[("easyfsmod-omnios-disk", w/"omnios.raw.zst")]
           vmdk=w/("omnios-"+os.environ.get("OMNIOS_VERSION","r151060")+".cloud.vmdk")
           if vmdk.exists():
               assets.append(("easyfsmod-omnios-cloud", vmdk))

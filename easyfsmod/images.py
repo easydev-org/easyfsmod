@@ -31,9 +31,9 @@ IMAGES = {
     "ffs":   ("netbsd",  "kernel",  "root=ld0a console=com rw"),
     "ffs2":  ("netbsd",  "kernel",  "root=ld0a console=com rw"),
     # illumos(OmniOS) 用 q35+OVMF 从盘自引导（无 kernel/无 -append）。独立命名避免与 FreeBSD 的
-    # zfs/ufs 冲突；omnis appliance 用 illumos 自己的 zpool/zfs/ufs 工具。
-    "illumos-zfs": ("omnis", "", ""),
-    "illumos-ufs": ("omnis", "", ""),
+    # zfs/ufs 冲突；omnios appliance 用 illumos 自己的 zpool/zfs/ufs 工具。
+    "illumos-zfs": ("omnios", "", ""),
+    "illumos-ufs": ("omnios", "", ""),
 }
 
 
@@ -59,7 +59,7 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
     raw_name = "easyfsmod-%s.raw" % appliance
     # firmware appliances (openbsd/illumos) have NO kernel artifact: the appliance disk carries its
     # own bootloader and the firmware boots it. kernel is then None.
-    needs_kernel = appliance not in ("openbsd", "illumos", "omnis")
+    needs_kernel = appliance not in ("openbsd", "illumos", "omnios")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)

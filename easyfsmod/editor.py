@@ -76,7 +76,7 @@ class Editor:
             "freebsd": "/dev/vtbd1", "netbsd": "/dev/ld1",
             # illumos/OmniOS: virtio-blk 盘是 /dev/dsk|rdsk/cXdYsY；appliance=c1t0d0，目标=c1t1d0。
             # zpool/newfs 用原始设备 /dev/rdsk/c1t1d0。
-            "omnis": "/dev/rdsk/c1t1d0",
+            "omnios": "/dev/rdsk/c1t1d0",
         }.get(self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
@@ -110,7 +110,7 @@ class Editor:
         boot_mode, machine = "direct", None
         ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE")
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
-        if self._appliance_name in ("openbsd", "illumos", "omnis"):
+        if self._appliance_name in ("openbsd", "illumos", "omnios"):
             # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
             machine = "q35,accel=kvm:tcg,vmport=off"
