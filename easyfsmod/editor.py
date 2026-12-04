@@ -274,28 +274,29 @@ class Editor:
         """illumos: find the TARGET virtio-blk disk (not the appliance root) and return /dev/rdsk/<name>.
 
         Names are cXtYd0 with X = controller slot (root is c1t0d0 in the measured appliance; the target
-        lands on another c, e.g. c3t0d0). We list virtio-block devices via `format` and exclude the one
-        backing `/` (its raw disk appears in `df /` as cXtYd0sN / dsk/cXtYd0...).
+        lands on another c, e.g. c3t0d0). The root disk is the one backing rpool; we get it from
+        `zpool status rpool` (or `df /`) and exclude it, picking the other virtio-blk disk.
         """
-        # disks `format` sees (Virtio Block Device only)
-        st, out = self.run("format </dev/null 2>/dev/null | sed -n 's/^.*\\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\\) .*/\\1/p'; "
-                           "echo '---'; df -h / 2>/dev/null")
-        names = [w for w in out.split() if w.startswith("c") and "t" in w and "d" in w]
-        # the root disk: appears in `df /` output (e.g. /dev/dsk/c1t0d0s0)
+        st, out = self.run(
+            "format </dev/null 2>/dev/null | sed -n 's/^.*\\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\\) .*/\\1/p'; "
+            "echo '@@@'; zpool status -P rpool 2>/dev/null; echo '@@@'; df / 2>/dev/null")
+        parts = out.split("@@@")
+        listout = parts[0]
+        rootinfo = " ".join(parts[1:])
         import re
-        root = None
-        m = re.search(r"(c\d+t\d+d\d+)", out.split("---")[-1])
-        if m:
-            root = m.group(1)
-        cand = [n for n in dict.fromkeys(names) if n != root]
-        if not cand:
+        disks = list(dict.fromkeys(re.findall(r"c\d+t\d+d\d+", listout)))
+        # root disk = any cXtYdZ named in zpool status rpool / df / output
+        roots = set(re.findall(r"c\d+t\d+d\d+", rootinfo))
+        cand = [d for d in disks if d not in roots]
+        if len(cand) != 1:
+            # fall back: the target is the non-root; if ambiguous, error with detail
             raise SystemExit(
-                "easyfsmod: illumos 目标盘探测失败（format 见: %r, root=%r）。用 Editor(device=...) 显式指定。"
-                % (names, root))
+                "easyfsmod: illumos 目标盘探测失败（disks=%r root=%r）。用 Editor(device=...) 显式指定。"
+                % (disks, sorted(roots)))
         target = cand[0]
-        say_dev = "/dev/rdsk/%s" % target
-        print("easyfsmod: omnios 目标盘 = %s (root=%s)" % (say_dev, root), flush=True)
-        return say_dev
+        dev = "/dev/rdsk/%s" % target
+        print("easyfsmod: omnios 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
+        return dev
 
     def _resolve_device(self) -> str:
         """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
