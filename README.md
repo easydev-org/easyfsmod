@@ -1,11 +1,11 @@
 # easyfsmod
 
-在**宿主**上编辑磁盘镜像的文件系统——不挂载宿主、不 chroot，而是启动一个 appliance microvm，把目标盘作为 `/dev/vdb` 挂进去，由 **机器内的内核和它自己的 mkfs/newfs/zpool** 做文件系统操作，宿主 Python 通过 **easyvm-agent（HTTP）** 逐条驱动并取回输出。
+在**宿主**上编辑磁盘镜像的文件系统——不挂载宿主、不 chroot，而是启动一个 appliance microvm，把目标盘作为 `/dev/vdb` 挂进去，由 **机器内的内核和它自己的 mkfs/newfs/zpool** 做文件系统操作，宿主 Python 通过 **easyvm-agent（协议 v2，protobuf）** 逐条驱动并取回输出。
 
 这是 libguestfs 的思路，但 appliance 和通信都用我们自己的东西：
 
-- 传输：`easyvm-agent`（静态 Go 二进制，easydev-org/easyvm-agent），qemu user-net 把宿主 127.0.0.1 端口转发到 guest，无需 tap/dnsmasq/iptables。
-- appliance：**debian**（ext4/xfs/btrfs）+ **freebsd**（ufs/ufs2/**zfs**）。FreeBSD 而不用 NetBSD，因为只有 FreeBSD base 自带 ZFS。
+- 传输：`easyvm-agent`（静态 Go 二进制，easydev-org/easyvm-agent），**反向通道**：guest 里的 agent 主动 `-connect 10.0.2.2:47590`（qemu user-net 的 host 别名，映射到宿主 loopback），宿主跑 `ReverseAgentServer` 接受这条连接，用协议 v2（varint + protobuf Frame）驱动。无需 tap/dnsmasq/iptables/hostfwd。
+- appliance：**debian**（ext4/xfs/btrfs）+ **freebsd**（ufs/ufs2/**zfs**）+ **netbsd**（ffs/ffs2）+ **omnios**（illumos-zfs/ufs）+ **openbsd**（openbsd-ffs）+ **macos**（apfs）。
 
 ## 用法
 
@@ -74,7 +74,8 @@ pflash）+ `isa-applesmc,osk=...` + patched Recovery（只读 USB）+ 目标 APF
    framework being unavailable` 6+ 分钟，同步运行则 t=0 就好）：等 DiskArbitration → 选目标 virtio 盘
    （排除 OpenCore 的 `boot.img` 和只读 Recovery USB）→ `diskutil mount` 已有 APFS 卷到 `/Volumes/easyfsmod`
    → 从 `http://10.0.2.2:<HTTP_PORT>` 取 darwin agent 并 `-port 47590` 监听。
-3. qemu user-net 的 `hostfwd` 把 host 端口转发到 guest:`47590`，host 侧 `easyfsmod.agent` 直接 `GET/PUT /file`。
+3. qemu user-net 的 `hostfwd` 把 host 端口转发到 guest:`47590`，host 侧 `easyfsmod.agent` 的 `HttpAgent` 直接 `GET/PUT /file`。
+   （**例外**：macOS 的 darwin agent 是 easyvm-agent v0.1.0，仍带 HTTP 监听；Linux/BSD 已迁到 v2 反向通道，不用 hostfwd。）
 
 资产（`recovery.dmg`/`boot.img`/`macos.rom`/`macos.vars`/`easyvm-agent-macos-amd64`）来自
 `ghcr.io/easydev-org/easyvm-macos`（一 tag 一文件，与 easyvm-macos 安装腿同一批字节）；Recovery 是 Apple 的，
