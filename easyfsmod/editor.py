@@ -83,7 +83,7 @@ class Editor:
             self._macos_bootstrap_text = bootstrap_script("http://10.0.2.2:%d" % HTTP_PORT)
         elif kernel is None or appliance_disk is None or append is None:
             from .images import image_for, appliance_paths
-            spec = image_for(fs)
+            spec = image_for(fs_alias)
             raw, kpath = appliance_paths(spec["appliance"], self.work)
             kernel = kernel or kpath
             appliance_disk = appliance_disk or raw
