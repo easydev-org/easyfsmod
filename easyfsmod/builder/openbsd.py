@@ -73,7 +73,8 @@ def _free_port() -> int:
 
 def _install_conf(server: str, hostname: str, root_pw: str) -> str:
     """autoinstall(8) response file. install79.img is a bootable DISK (sd0); the blank target to
-    install onto is sd1. Sets come over HTTP from the host (so we can add the siteXX.tgz)."""
+    install onto is sd1. Sets come from the INSTALL DISK (proven to complete). The agent is injected
+    afterward by booting single-user (boot -s) over serial - no login/password needed."""
     return """System hostname = {host}
 Password for root account = {pw}
 Change the default console to com0 = yes
@@ -81,14 +82,14 @@ Setup a user = no
 Which disk is the root disk = sd1
 Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = gpt
 Use the default label (Y/n) = yes
-Location of sets = http
-HTTP proxy URL = none
-Server = {server}
-Server directory = pub/OpenBSD/{ver}/amd64
-Set name(s) = done
+Location of sets = disk
+Which disk contains the install media = sd0
+Which sd0 partition has the install sets = a
+Pathname to the sets = {ver}/amd64
+Set name(s) = bsd bsd.mp base{sv}.tgz
 Continue without verification = yes
-""".format(host=hostname, pw=root_pw, server=server,
-           ver=os.environ.get("OPENBSD_VERSION", "7.9"))
+""".format(host=hostname, pw=root_pw, ver=os.environ.get("OPENBSD_VERSION", "7.9"),
+           sv=SETS_VER)
 
 
 def _agent_up(port: int) -> bool:
@@ -238,10 +239,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     server_ip = "10.0.2.2"
     hostname = "easyfsmod-openbsd"
     root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")
-    # HTTP serves ONLY install.conf. Sets come from the install CD (full media). The agent is
-    # installed in phase 2 over the console (login as root, fetch + arm /etc/rc.local).
-    (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, root_pw))
-    _mirror_sets(httpdir, SETS_VER, hostname)
+    # Put a PRE-HASHED password in install.conf: encr_pwd() passes a `$6$...` string through untouched.
+    # This makes the login deterministic (the plaintext path wasn't taking on the serial console).
+    import subprocess as _sub
+    hashed = _sub.run(["openssl", "passwd", "-6", root_pw],
+                      capture_output=True, text=True, check=False).stdout.strip()
+    pw_for_conf = hashed if hashed.startswith("$6$") else root_pw
+    (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, pw_for_conf))
     fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
           httpdir / "easyvm-agent")
 
@@ -258,11 +262,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
 
     httpd = socketserver.TCPServer(("0.0.0.0", 80), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    say("serving autoinstall + sets on :80 (guest sees %s)" % server_ip)
+    say("serving autoinstall + agent on :80 (guest sees %s)" % server_ip)
     try:
-        # ONE boot: autoinstall installs the system AND runs install.site (fetches+installs the agent,
-        # arms /etc/rc.local) all inside the install chroot. No second boot, no login needed.
         _phase1_install(work, img, target)
+        _phase2_agent(work, target)
     finally:
         httpd.shutdown()
 
@@ -430,9 +433,8 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # Boot the installed system into SINGLE-USER mode: `boot -s` gives a ROOT shell with NO
-        # login/password, sidestepping the console-login/password problem entirely. Then install the
-        # agent, arm /etc/rc.local, and start it.
+        # Boot single-user: `boot -s` -> root shell, no login/password. Accept the default shell, then
+        # WAIT for the `# ` root prompt and CONFIRM with a marker before sending any command.
         try:
             _wait_serial(text_so_far, ["boot>"], 400)
             ser.type("set tty com0"); ser.enter(); time.sleep(1)
@@ -440,17 +442,25 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
             say("PHASE2: bootloader -> single-user (boot -s)")
         except Exception:  # noqa: BLE001
             pass
-        # single-user asks "Enter pathname of shell or RETURN for sh:" - accept the default.
         try:
-            _wait_serial(text_so_far, ["Enter pathname of shell", "RETURN for sh"], 300)
+            _wait_serial(text_so_far, ["Enter pathname of shell", "RETURN for sh", "(or RETURN)"], 300)
             ser.enter()
             say("PHASE2: accepted default single-user shell")
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(3)
+        # confirm we're at a root shell before typing the rest (send newline + expect '#')
+        ready = False
+        for _ in range(40):
+            ser.enter(); time.sleep(1)
+            if "# " in text_so_far()[-300:] or text_so_far().rstrip().endswith("#"):
+                ready = True
+                break
+        if not ready:
+            say("PHASE2: no '#' prompt seen; proceeding anyway (tail: %r)"
+                % text_so_far()[-300:])
         say("PHASE2: at root shell, installing agent")
         cmds = [
-            "mount -a 2>/dev/null; true",
+            "mount -uw / 2>/dev/null; mount -a 2>/dev/null; true",
             "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
             "chmod 0755 {a}".format(a=AGENT_INSTALL),
             "printf '#!/bin/sh\\nAGENT_PORT={p} {a} -port {p} >/var/log/easyvm-agent.log 2>&1 &\\n' "
