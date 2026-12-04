@@ -57,10 +57,16 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 
 ### OpenBSD / illumos appliance 怎么做出来的（不预装镜像，而是官方安装）
 
-- **OpenBSD**：官方没有预装盘。用原版 `install79.iso` 当 CD（EFI 引导）+ 串口发 `set tty com0`/`boot`/`A`
-  进 autoinstall；**sets 与响应文件走 HTTP**（`index.txt` 作为免签列表，`site79-<host>.tgz` 里的
-  `install.site` 在安装 chroot 内装 agent 并写 `/etc/rc.local`）。全程零登录、零二次启动。目标盘用
-  **GPT**（MBR 无 EFI 分区，UEFI 引导不了）。
+- **OpenBSD**：不再跑 ISO autoinstall——改为 **appliance 自举（self-bootstrap）**。首次用原版
+  `install79.iso`（EFI 引导 + HTTP sets + `install.site` 注入 agent）装出一张母盘；此后每次构建直接
+  **用这张母盘的 OpenBSD 工具对空白 8G 盘自举**（母盘在 guest 里就是 sd1）：
+  `fdisk -gy -b 532480`（GPT + 260MB ESP）→ `disklabel -w -A -T('/ *')`（单根吃满）→ `newfs` →
+  解 `base79.tgz` → **从母盘 `/etc` 种子账号/组库**（base79 不含 `master.passwd`/`group`/`pwd.db`/`motd`，
+  这些由安装器从 ramdisk 拷入，无独立 etc set）→ 装 agent + `rc.local` → `/etc/boot.conf`(`set tty com0`)
+  /`rc.conf`(`rc_configured=YES`)/`fstab`/`hostname.vio0` → `MAKEDEV all`（base 不含 /dev 节点）→
+  `installboot -p` + `installboot`（写 BIOS + EFI loader 到 ESP）。全程零登录、零 ISO。
+  MEASURED：POC run 47312677260 二启 agent answered；正式 openbsd-image run 47314557697 全绿；
+  e2e run 47315400644 `openbsd-ffs PASSED`。构建时先拉 ghcr 母盘，无母盘才回退 ISO autoinstall（首次兜底）。
 - **illumos（OmniOS）**：官方有装好的 `omnios-*.cloud.vmdk`。启动一次 + NoCloud(cloud-init) seed：
   设 root 密码、wget agent、注册 SMF 服务 `site/easyvm-agent`。cloud vmdk 镜像到 ghcr
   （`easyfsmod-omnios-cloud`）避免每次重下 1.1GB。
@@ -108,7 +114,7 @@ NetBSD / OpenBSD / illumos 现在也各有独立 appliance（netbsd / openbsd / 
 `easyfsmod-debian/freebsd/netbsd/omnios/openbsd` 由本仓库 CI 各自构建并发布到 ghcr：
 - debian/freebsd/netbsd：纯离线拼盘（解 LXC/BSD sets + makefs/mke2fs + 注入 easyvm-agent）；
 - omnios：官方 cloud vmdk + 一次 cloud-init 注入 agent；
-- openbsd：官方安装盘 + 无人值守 autoinstall（HTTP sets + install.site 注入 agent）。
+- openbsd：母盘自举（appliance 自带 OpenBSD 工具对空白盘 fdisk/disklabel/newfs/tar/installboot，"母盘→新盘"闭环）。
 ## 运行时镜像（开箱即用，无需宿主装 qemu）
 
 方案 2：镜像内置 `qemu-system-x86`、`qemu-img`、`easyfsmod`，以及**一套 appliance 盘 + 内核**
