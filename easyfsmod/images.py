@@ -40,6 +40,12 @@ IMAGES = {
     # Recovery 只做一件事：同步 mount 已有 APFS 卷 → 起 darwin agent → host 用 file 读写。
     # 它不是安装流程（不做 startosinstall / erase），只是一个最小的 macOS 用户态。
     "apfs": ("macos", "", ""),
+    # alpine appliance: the same fs work as debian (ext4/xfs/btrfs) but on a ~10x smaller root
+    # (minirootfs + busybox/openrc + musl). Same microvm kernel + append; only the root disk differs.
+    # Opt into it with the `-alpine` fs aliases.
+    "ext4-alpine":  ("alpine", "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
+    "xfs-alpine":   ("alpine", "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
+    "btrfs-alpine": ("alpine", "vmlinuz", "console=ttyS0 root=/dev/vda rw rootfstype=ext4"),
 }
 
 
@@ -96,7 +102,7 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
       2) $EASYFSMOD_APPLIANCE_DIR/<appliance>/...  （运行时镜像内置）
     都给不出就报错，提示“需要本地 appliance 盘+内核”（部署期提供，不由库拉取）。
     """
-    kern_name = "vmlinuz" if appliance == "debian" else "kernel"
+    kern_name = "vmlinuz" if appliance in ("debian", "alpine") else "kernel"
     raw_name = "easyfsmod-%s.raw" % appliance
     # firmware appliances (openbsd/illumos/omnios/macos) have NO kernel artifact: the appliance disk
     # carries its own bootloader (or, for macos, is a patched Recovery booted by OpenCore+OVMF).

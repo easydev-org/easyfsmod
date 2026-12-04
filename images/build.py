@@ -33,7 +33,7 @@ def say(m):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--appliance", required=True, choices=["debian", "freebsd", "netbsd"])
+    ap.add_argument("--appliance", required=True, choices=["debian", "freebsd", "netbsd", "alpine"])
     ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
     a = ap.parse_args()
     work = pathlib.Path(a.work)
@@ -43,6 +43,14 @@ def main() -> int:
         say("构建 debian appliance（解 LXC tree + 写文件 + agent + mke2fs，无 chroot/无 boot）")
         from easyfsmod.builder.appliance_debian import build_debian_appliance
         build_debian_appliance(work)
+    elif a.appliance == "alpine":
+        say("构建 alpine appliance（minirootfs + chroot apk 装 fs 工具 + agent + mke2fs + slim）")
+        from easyfsmod.builder.appliance_alpine import build_alpine_appliance
+        packed = build_alpine_appliance(work)
+        dst = work / "easyfsmod-alpine.raw.zst"
+        if packed.exists() and packed != dst:
+            packed.rename(dst)
+        say("alpine 完成：%s" % dst.name)
     elif a.appliance == "netbsd":
         say("构建 netbsd appliance（sets + toolchain makefs + 注入 agent）")
         from easyfsmod.builder import netbsd

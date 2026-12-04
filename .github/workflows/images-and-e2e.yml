@@ -16,6 +16,66 @@ permissions:
   packages: write
 
 jobs:
+  build-alpine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # chroot apk needs root + mknod; the same easyvm-client container as debian.
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW --cap-add MKNOD
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（容器内 root）
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs
+          # 需要 mkfs.ext4 给 mke2fs_image；chroot 用到的 alpine 自有工具在 minirootfs 里。
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: alpine appliance（minirootfs + apk 装 fs 工具 + agent + slim + mke2fs）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 images/build.py --appliance alpine --work "$PWD/img-alpine"
+          ls -la img-alpine
+      - name: 取 Linux 内核（与 debian 同一 microvm-bzImage）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          d=pathlib.Path("img-alpine"); d.mkdir(parents=True, exist_ok=True)
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
+          print("vmlinuz:", (d/"vmlinuz").stat().st_size)
+          PY
+      - name: 推 alpine 镜像
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-alpine")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-alpine-disk", w/"easyfsmod-alpine.raw.zst"),
+                                      ("easyfsmod-alpine-kernel", w/"vmlinuz")]))
+          print("pushed alpine")
+          PY
+      - name: 上传 alpine appliance 盘+内核为 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpine-appliance
+          path: |
+            img-alpine/easyfsmod-alpine.raw.zst
+            img-alpine/vmlinuz
+
   build-debian:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

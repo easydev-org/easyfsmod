@@ -45,6 +45,14 @@ class Editor:
                  partition: int | str | None = None,
                  device: str | None = None):
         self.work = pathlib.Path(work)
+        # `-alpine` aliases pick the alpine appliance but the FILESYSTEM is still ext4/xfs/btrfs; the
+        # alias is about WHICH root disk boots, not which fs to make. Keep the original for image_for,
+        # normalize `fs` so every mkfs/mount path sees the base fs name.
+        self.appliance_flavor = None
+        fs_alias = fs
+        if fs.endswith("-alpine"):
+            self.appliance_flavor = "alpine"
+            fs = fs[: -len("-alpine")]
         self.fs = fs
         self.mount_point = mount_point
         if fs == "apfs":
@@ -59,7 +67,7 @@ class Editor:
         self._partition = partition
         self._resolved_device: str | None = None
         from .images import image_for
-        self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd
+        self._appliance_name = image_for(fs_alias)["appliance"]   # debian / freebsd / alpine
         # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         self._macos_assets = None
@@ -235,6 +243,12 @@ class Editor:
         need = {"ext4": "e2fsprogs", "btrfs": "btrfs-progs", "xfs": "xfsprogs",
                 "ufs": None, "ufs2": None, "zfs": None}.get(self.fs)
         if not need:
+            return
+        # alpine: the fs tools are BAKED INTO the appliance at build time (appliance_alpine.py), so
+        # there is nothing to install and no package manager to clean — the disk is already minimal.
+        if self._appliance_name == "alpine":
+            self._must("command -v mkfs.%s >/dev/null 2>&1" % self.fs,
+                       "check mkfs.%s present in alpine appliance" % self.fs, timeout=60)
             return
         # 装完工具后就地清理：apt 数据库/缓存 + 新装包里带的文档/翻译/man——让 appliance 盘保持干净。
         # 这是「运行期装完工具后清理」，不是构建期：工具装进本盘（rw）后，包管理器数据库对后续运行无用。

@@ -179,3 +179,40 @@ def inject_netbsd(root: pathlib.Path, work: pathlib.Path) -> None:
         rcc.write_text(t + '\neasyvm_agent="YES"\n')
     print("agent_inject: netbsd 已装 rc.d 服务 /etc/rc.d/easyvm_agent（rc.conf easyvm_agent=YES）",
           flush=True)
+
+
+def inject_alpine(root: pathlib.Path, work: pathlib.Path) -> None:
+    """alpine appliance：拷 agent + 写 OpenRC 服务（/etc/init.d/easyvm-agent）+ 加入默认 runlevel。
+
+    与 debian 的 systemd unit 同一个意思：开机由 init 拉起 agent 的 v2 反向通道（dial 10.0.2.2）。
+    OpenRC 的 runlevel 是 /etc/runlevels/default/ 里的符号链接，指向 /etc/init.d/ 的服务脚本。
+    """
+    binary = fetch_agent(work, "linux")   # linux/amd64 静态 Go 二进制，在 musl/alpine 上直接跑
+    bindst = root / AGENT_INSTALL.lstrip("/")
+    bindst.parent.mkdir(parents=True, exist_ok=True)
+    bindst.write_bytes(binary.read_bytes())
+    bindst.chmod(0o755)
+
+    script = (
+        "#!/sbin/openrc-run\n"
+        "# easyvm-agent: v2 reverse channel; the agent DIALS 10.0.2.2:%(port)d (host ReverseAgentServer).\n"
+        "name=\"easyvm-agent\"\n"
+        "description=\"easyvm-agent (reverse channel) for host-side disk editing\"\n"
+        "command=\"%(agent)s\"\n"
+        "command_args=\"-connect %(connect)s\"\n"
+        "command_background=true\n"
+        "pidfile=\"/run/easyvm-agent.pid\"\n"
+        "output_log=\"/var/log/easyvm-agent.log\"\n"
+        "error_log=\"/var/log/easyvm-agent.log\"\n"
+        "depend() { need net; after firewall; }\n"
+    ) % {"port": AGENT_PORT, "agent": AGENT_INSTALL, "connect": AGENT_CONNECT}
+    initd = root / "etc/init.d/easyvm-agent"
+    _write(initd, script, mode=0o755)
+
+    default = root / "etc/runlevels/default"
+    default.mkdir(parents=True, exist_ok=True)
+    link = default / "easyvm-agent"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to("/etc/init.d/easyvm-agent")
+    print("agent_inject: alpine 已装 OpenRC 服务 easyvm-agent（default runlevel）", flush=True)

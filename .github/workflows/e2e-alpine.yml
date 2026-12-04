@@ -1,0 +1,88 @@
+name: e2e-alpine
+
+# 验证 alpine appliance（ext4/xfs/btrfs 的 mkfs/挂载/读写/raw 往返），与 e2e-linux 同流程，但用
+# easyfsmod-alpine-disk / -kernel（minirootfs + musl + openrc + 内置 fs 工具，v2 反向通道）。
+# 目的：证明 tiny alpine appliance 能替代 debian 做同样的 fs 工作。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-alpine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        fs: [ext4, btrfs, xfs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 启用 KVM
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+      - name: 准备 alpine appliance 盘+内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/alpine
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/alpine")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-alpine-disk", d/"easyfsmod-alpine-disk.raw.zst"))
+          reg.pull("easyfsmod-alpine-kernel", d/"vmlinuz")
+          target = d/"easyfsmod-alpine.raw"
+          with open(got, "rb") as f: magic = f.read(4)
+          if magic == b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got != target:
+            got.rename(target)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 端到端 ${{ matrix.fs }}（alpine appliance）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FS: ${{ matrix.fs }}
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          fs = os.environ["FS"]
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img", "create", "-f", "qcow2", target, "512M"], check=True)
+          with Editor("/tmp/e", fs=fs + "-alpine") as ed:
+              ed.open(target).mkfs()
+              ed.mount()
+              ed.write("/hello.txt", f"EASYFSMOD-ALPINE-{fs}-OK")
+              names = ed.ls("/")
+              assert "hello.txt" in names, names
+              assert ed.read("/hello.txt").decode() == f"EASYFSMOD-ALPINE-{fs}-OK"
+              ed.umount()
+              ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+          with Editor("/tmp/e", fs=fs + "-alpine") as ed:
+              ed.open("/tmp/e/out.raw", format="raw").mount()
+              got = ed.read("/hello.txt").decode()
+              ed.umount()
+          assert got == f"EASYFSMOD-ALPINE-{fs}-OK", got
+          print(f"{fs}-alpine PASSED:", got)
+          PY

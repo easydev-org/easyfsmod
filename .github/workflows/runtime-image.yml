@@ -247,6 +247,54 @@ jobs:
           docker push "$IMG:omnios"
           echo "pushed $IMG:omnios"
 
+  alpine-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    env:
+      APPLIANCE: alpine
+    steps:
+      - uses: actions/checkout@v4
+      - name: 从 ghcr 拉 alpine 盘 + 内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          d=pathlib.Path("appliance/alpine"); d.mkdir(parents=True, exist_ok=True)
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-alpine-disk", d/"easyfsmod-alpine.raw.zst")
+          reg.pull("easyfsmod-alpine-kernel", d/"vmlinuz")
+          PY
+      - name: 归整 build context：解压盘成 raw
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, subprocess
+          d = pathlib.Path("appliance/alpine")
+          zst = d/"easyfsmod-alpine.raw.zst"; target = d/"easyfsmod-alpine.raw"
+          if zst.exists():
+              with open(zst,"rb") as f: magic=f.read(4)
+              if magic == b"\x28\xb5\x2f\xfd":
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              else:
+                  zst.rename(target)
+          assert target.exists() and (d/"vmlinuz").exists(), sorted(p.name for p in d.iterdir())
+          print("alpine 就绪:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: docker build + push (:alpine)
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMG=ghcr.io/easydev-org/easyfsmod
+          docker build --build-arg APPLIANCE=alpine -t "$IMG:alpine" .
+          docker push "$IMG:alpine"
+          echo "pushed $IMG:alpine"
+
   openbsd-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
