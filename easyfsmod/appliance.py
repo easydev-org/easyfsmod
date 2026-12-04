@@ -84,6 +84,7 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # (partition 'a' = whole disk); then newfs the raw 'a' partition. `device` is /dev/sdN ->
         # raw whole disk /dev/rsdN.
         rsd = device.replace("/dev/sd", "/dev/rsd")
-        return ("disklabel -w -A %s auto >/dev/null 2>&1 || true; "
-                "newfs%s %sa%s" % (rsd, lab, rsd, x))
+        # 写默认 disklabel（a=整盘），再 newfs 分区 a。不吞 disklabel 的报错，便于定位。
+        return ("disklabel -w -A %s auto || disklabel -w %s auto; "
+                "newfs%s %sa%s" % (rsd, rsd, lab, rsd, x))
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)
