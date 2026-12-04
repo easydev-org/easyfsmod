@@ -43,6 +43,27 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 | ext4 / xfs / btrfs | debian | e2fsprogs / xfsprogs / btrfs-progs |
 | ufs / ufs2 / zfs | freebsd | newfs / zpool+zfs（base 自带）|
 | ffs / ffs2 | netbsd | newfs（FFSv2，base 自带；先 disklabel 4.2BSD）|
+| illumos-zfs / illumos-ufs | omnios | zpool/zfs、newfs（OmniOS 自带；q35+OVMF 固件启动）|
+| openbsd-ffs | openbsd | disklabel + newfs（OpenBSD FFS；q35+OVMF 固件启动）|
+
+### appliance 的两种启动模型
+
+- **microvm + `-kernel` 直启**（Linux / FreeBSD / NetBSD）：qemu `-machine microvm`，内核直启。
+  Linux 用 `acpi=on`（ACPI 发现 virtio-mmio，且多核）；FreeBSD / NetBSD 用 `acpi=off`（PVH +
+  virtio-mmio，靠 MPTable 多核）。
+- **q35 + OVMF 固件从盘自引导**（OpenBSD / illumos）：这两个没有 PVH/`-kernel` 入口，appliance 盘
+  自带 bootloader，固件（OVMF）引导它。需要宿主 `ovmf`，并设 `EASYFSMOD_OVMF_CODE` / `EASYFSMOD_OVMF_VARS`
+  （vars 必须可写，运行时用副本）。
+
+### OpenBSD / illumos appliance 怎么做出来的（不预装镜像，而是官方安装）
+
+- **OpenBSD**：官方没有预装盘。用原版 `install79.iso` 当 CD（EFI 引导）+ 串口发 `set tty com0`/`boot`/`A`
+  进 autoinstall；**sets 与响应文件走 HTTP**（`index.txt` 作为免签列表，`site79-<host>.tgz` 里的
+  `install.site` 在安装 chroot 内装 agent 并写 `/etc/rc.local`）。全程零登录、零二次启动。目标盘用
+  **GPT**（MBR 无 EFI 分区，UEFI 引导不了）。
+- **illumos（OmniOS）**：官方有装好的 `omnios-*.cloud.vmdk`。启动一次 + NoCloud(cloud-init) seed：
+  设 root 密码、wget agent、注册 SMF 服务 `site/easyvm-agent`。cloud vmdk 镜像到 ghcr
+  （`easyfsmod-omnios-cloud`）避免每次重下 1.1GB。
 
 ### 分区盘（GPT/MBR）
 
@@ -75,7 +96,7 @@ btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行�
   NetBSD/OpenBSD 盘应各自用 NetBSD/OpenBSD appliance（各自内核 + `newfs_ffs`/`disklabel`）。
 - **Solaris UFS**：又是另一套布局，与 FreeBSD UFS2 不通用。
 
-要支持 NetBSD/OpenBSD/illumos，需各自新增 appliance（各自内核 + 用户态工具），而非复用 freebsd 镜像。
+NetBSD / OpenBSD / illumos 现在也各有独立 appliance（netbsd / openbsd / omnios），各自内核 + 用户态工具。
 
 
 ## 依赖
@@ -84,7 +105,10 @@ btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行�
 
 ## 镜像
 
-`easyfsmod-debian` / `easyfsmod-freebsd` 由本仓库 CI 从 easyvm-microvm 的 `debian-minimal`/`freebsd-minimal` 盘启动、装入 easyvm-agent 与 fs 工具后重新发布到 ghcr。
+`easyfsmod-debian/freebsd/netbsd/omnios/openbsd` 由本仓库 CI 各自构建并发布到 ghcr：
+- debian/freebsd/netbsd：纯离线拼盘（解 LXC/BSD sets + makefs/mke2fs + 注入 easyvm-agent）；
+- omnios：官方 cloud vmdk + 一次 cloud-init 注入 agent；
+- openbsd：官方安装盘 + 无人值守 autoinstall（HTTP sets + install.site 注入 agent）。
 ## 运行时镜像（开箱即用，无需宿主装 qemu）
 
 方案 2：镜像内置 `qemu-system-x86`、`qemu-img`、`easyfsmod`，以及**一套 appliance 盘 + 内核**
@@ -94,8 +118,12 @@ btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行�
 ghcr.io/easydev-org/easyfsmod:debian    # ext4 / xfs / btrfs（也即 :latest）
 ghcr.io/easydev-org/easyfsmod:freebsd   # ufs / ufs2 / zfs
 ghcr.io/easydev-org/easyfsmod:netbsd    # ffs / ffs2（NetBSD 原生 FFSv2）
-ghcr.io/easydev-org/easyfsmod:omnios     # illumos-zfs / illumos-ufs（OmniOS, q35+OVMF 固件启动）
+ghcr.io/easydev-org/easyfsmod:omnios    # illumos-zfs / illumos-ufs（OmniOS, q35+OVMF 固件启动）
+ghcr.io/easydev-org/easyfsmod:openbsd   # openbsd-ffs（OpenBSD, q35+OVMF 固件启动）
 ```
+
+OpenBSD / illumos 的镜像没有 kernel（盘自带 bootloader，q35+OVMF 固件启动）；运行时同样需要宿主
+`--device /dev/kvm`，并让 OVMF 可用（镜像内已含 debian 发行版的 OVMF；或设 `EASYFSMOD_OVMF_CODE/VARS`）。
 
 用法（目标盘用 -v 挂进来，每次编辑按需起一次 appliance、用完关；qemu 不常驻，因为块设备不能运行中热插拔）：
 
