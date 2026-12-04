@@ -22,7 +22,7 @@ import socket
 import subprocess
 import time
 
-MACHINE = "microvm,accel=kvm:tcg,acpi=on,pic=on,rtc=on,pcie=off,graphics=off"
+MACHINE = "microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
 AGENT_GUEST_PORT = 47590
 
 
