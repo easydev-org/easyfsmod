@@ -14,7 +14,18 @@ import urllib.request
 
 AGENT_INSTALL = "/usr/local/bin/easyvm-agent"
 AGENT_PORT = 47590
-RELEASE = ("https://github.com/easydev-org/easyvm-agent/releases/latest/download/")
+# = PINNED, NOT `latest` ================================================================
+#
+# MEASURED: v0.0.8 (commit 35bc189, 2026-12-04) REMOVED the HTTP listening mode; the agent now speaks
+# ONLY the `-connect` reverse channel (the daemon's NAT-only model). easyfsmod has NO daemon: it runs
+# qemu directly and reaches the guest through `hostfwd`, i.e. it needs the agent to LISTEN on -port and
+# answer HTTP `/healthz /exec /file`. A `latest` pull therefore installs an agent that Fatals at boot
+# ("-connect host:port is required") and every rebuilt appliance stops answering.
+#
+# v0.0.7 is the last release with the HTTP server. Pin it so a rebuilt disk keeps the transport this
+# library actually uses; bump only when easyfsmod moves to a reverse channel too.
+AGENT_RELEASE = os.environ.get("EASYFSMOD_AGENT_RELEASE", "v0.0.7")
+RELEASE = ("https://github.com/easydev-org/easyvm-agent/releases/download/%s/" % AGENT_RELEASE)
 
 
 def fetch_agent(work: pathlib.Path, goos: str) -> pathlib.Path:
