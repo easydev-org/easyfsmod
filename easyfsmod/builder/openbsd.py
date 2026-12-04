@@ -125,24 +125,36 @@ PORT_AGENT_HTTP = 0   # set at runtime (host port the guest reaches as 10.0.2.2:
 
 
 def _remaster_iso(work: pathlib.Path, src_iso: pathlib.Path, root_pw: str, agent_http_port: int) -> pathlib.Path:
-    """Copy src_iso and add /auto_install.conf + /<ver>/amd64/siteVV-<host>.tgz, preserving boot."""
+    """Fully REBUILD the install ISO with our two files added, using the original El Torito layout.
+
+    `xorriso -boot_image replay` (the first attempt) moved the boot image LBA, and the OpenBSD
+    bootloader then could not read the CD9660 files (`cd0a:/7.9/amd64/bsd.rd: No such file`). A full
+    `-as mkisofs` rebuild with the SAME -b/-e boot images (BIOS cdbr + UEFI eficdboot) keeps the
+    filesystem and the boot record consistent, so the bootloader reads the files.
+    """
     global PORT_AGENT_HTTP
     PORT_AGENT_HTTP = agent_http_port
-    stage = work / "isostage"
-    stage.mkdir(parents=True, exist_ok=True)
-    (stage / "auto_install.conf").write_text(_install_conf(root_pw))
-    site_dir = stage / VERSION / "amd64"
-    site_dir.mkdir(parents=True, exist_ok=True)
-    _site_tgz(site_dir / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME)))
+    tree = work / "isotree"
+    tree.mkdir(parents=True, exist_ok=True)
+    # extract the whole original ISO into a tree
+    run(["xorriso", "-indev", str(src_iso), "-osirrox", "on", "-extract", "/", str(tree)],
+        step="xorriso extract")
+    # add our files
+    (tree / "auto_install.conf").write_text(_install_conf(root_pw))
+    amd = tree / VERSION / "amd64"
+    amd.mkdir(parents=True, exist_ok=True)
+    _site_tgz(amd / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME)))
     out = work / "install-remaster.iso"
-    # xorriso: add the two files into the existing ISO tree, replay the El Torito boot record.
-    run(["xorriso", "-indev", str(src_iso), "-outdev", str(out),
-         "-boot_image", "any", "replay",
-         "-map", str(stage / "auto_install.conf"), "/auto_install.conf",
-         "-map", str(site_dir / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME))),
-         "/%s/amd64/site%s-%s.tgz" % (VERSION, SETS_VER, HOSTNAME)],
-        step="xorriso remaster")
-    say("remastered iso: %s (%.0f MiB)" % (out.name, out.stat().st_size / 1048576))
+    # full rebuild with the ORIGINAL El Torito args (BIOS no-emul cdbr + UEFI alt-boot eficdboot)
+    run(["xorriso", "-as", "mkisofs", "-o", str(out),
+         "-R", "-J", "-V", "OpenBSD/amd64   %s Install CD" % VERSION,
+         "-b", "%s/amd64/cdbr" % VERSION, "-c", "%s/amd64/boot.catalog" % VERSION,
+         "-no-emul-boot", "-boot-load-size", "4",
+         "-eltorito-alt-boot", "-e", "%s/amd64/eficdboot" % VERSION,
+         "-no-emul-boot", "-boot-load-size", "700",
+         str(tree)],
+        step="xorriso mkisofs rebuild")
+    say("rebuilt iso: %s (%.0f MiB)" % (out.name, out.stat().st_size / 1048576))
     return out
 
 
