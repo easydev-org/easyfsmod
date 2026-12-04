@@ -269,11 +269,44 @@ class Editor:
                 return t
         return None
 
+    def _resolve_omnis_device(self) -> str:
+        """illumos: find the TARGET virtio-blk disk (not the appliance root) and return /dev/rdsk/<name>.
+
+        Names are cXtYd0 with X = controller slot (root is c1t0d0 in the measured appliance; the target
+        lands on another c, e.g. c3t0d0). We list virtio-block devices via `format` and exclude the one
+        backing `/` (its raw disk appears in `df /` as cXtYd0sN / dsk/cXtYd0...).
+        """
+        # disks `format` sees (Virtio Block Device only)
+        st, out = self.run("format </dev/null 2>/dev/null | sed -n 's/^.*\\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\\) .*/\\1/p'; "
+                           "echo '---'; df -h / 2>/dev/null")
+        names = [w for w in out.split() if w.startswith("c") and "t" in w and "d" in w]
+        # the root disk: appears in `df /` output (e.g. /dev/dsk/c1t0d0s0)
+        import re
+        root = None
+        m = re.search(r"(c\d+t\d+d\d+)", out.split("---")[-1])
+        if m:
+            root = m.group(1)
+        cand = [n for n in dict.fromkeys(names) if n != root]
+        if not cand:
+            raise SystemExit(
+                "easyfsmod: illumos 目标盘探测失败（format 见: %r, root=%r）。用 Editor(device=...) 显式指定。"
+                % (names, root))
+        target = cand[0]
+        say_dev = "/dev/rdsk/%s" % target
+        print("easyfsmod: omnios 目标盘 = %s (root=%s)" % (say_dev, root), flush=True)
+        return say_dev
+
     def _resolve_device(self) -> str:
         """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
         if self._resolved_device:
             return self._resolved_device
         if self._partition is None:
+            # illumos/OmniOS: virtio-blk 盘名是 cXtYd0，X 取决于控制器插槽，不固定（实测目标盘是
+            # c3t0d0，根盘 c1t0d0）。自动探测：format 列出所有 virtio-blk，排除根盘（df / 所在），
+            # 取目标盘（/dev/rdsk/<name>）。显式 device 传入则跳过探测。
+            if self._appliance_name == "omnios":
+                self._resolved_device = self._resolve_omnis_device()
+                return self._resolved_device
             # NetBSD FFS lives on disklabel partition 'a' (we disklabel + newfs the raw 'a' in
             # appliance.mkfs_command), so the mountable device is /dev/ld1a, not the whole disk.
             if self._appliance_name == "netbsd" and self.fs in ("ffs", "ffs2"):
