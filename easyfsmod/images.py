@@ -75,10 +75,11 @@ def macos_asset_paths(work: pathlib.Path | str | None = None) -> dict[str, pathl
             names = disk_names.get(logical, (logical,))
             for n in names:
                 if (r / n).exists():
-                    found[logical] = r / n
+                    # 统一暴露为磁盘上的真名（launch 用 `macos.vars`，不是发布名 `.template`）。
+                    found[n] = r / n
                     break
         # the plausible minimum: recovery + boot + rom + vars + agent
-        if all(k in found for k in ASSETS):
+        if all(any(k in found for k in disk_names.get(lg, (lg,))) for lg in ASSETS):
             return found
     raise SystemExit(
         "easyfsmod: 找不到 macOS appliance 资产（查过 %s）。\n"
