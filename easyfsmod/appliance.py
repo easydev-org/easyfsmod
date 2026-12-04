@@ -31,6 +31,8 @@ FAMILY = {
     # illumos(OmniOS) appliance: its own zpool/zfs and newfs.
     "illumos-zfs": "bsd",
     "illumos-ufs": "bsd",
+    # OpenBSD's own FFS (newfs on a disklabel 'a' partition).
+    "openbsd-ffs": "bsd",
 }
 
 
@@ -77,4 +79,11 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
     if fs == "illumos-ufs":
         # illumos newfs over the raw device.
         return "newfs%s %s%s" % (lab, device, x)
+    if fs == "openbsd-ffs":
+        # OpenBSD newfs needs a disklabel (4.2BSD partition). `disklabel -w -A` writes a default label
+        # (partition 'a' = whole disk); then newfs the raw 'a' partition. `device` is /dev/sdN ->
+        # raw whole disk /dev/rsdN.
+        rsd = device.replace("/dev/sd", "/dev/rsd")
+        return ("disklabel -w -A %s auto >/dev/null 2>&1 || true; "
+                "newfs%s %sa%s" % (rsd, lab, rsd, x))
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)

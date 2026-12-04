@@ -77,6 +77,8 @@ class Editor:
             "freebsd": "/dev/vtbd1", "netbsd": "/dev/ld1",
             # illumos/OmniOS: virtio-blk 盘名在 guest 里探测（见 _resolve_omnis_device）；先给占位。
             "omnios": "/dev/rdsk/c1t1d0",
+            # OpenBSD: appliance 根 sd0，目标第二块 virtio-blk = sd1（OpenBSD 叫 sd*）。
+            "openbsd": "/dev/sd1",
         }.get(self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
@@ -312,6 +314,9 @@ class Editor:
             # NetBSD FFS lives on disklabel partition 'a' (we disklabel + newfs the raw 'a' in
             # appliance.mkfs_command), so the mountable device is /dev/ld1a, not the whole disk.
             if self._appliance_name == "netbsd" and self.fs in ("ffs", "ffs2"):
+                self._resolved_device = self._device + "a"
+            elif self._appliance_name == "openbsd" and self.fs == "openbsd-ffs":
+                # OpenBSD: mounted as /dev/sd1a (partition 'a' of the raw disk we disklabel+newfs'd).
                 self._resolved_device = self._device + "a"
             else:
                 self._resolved_device = self._device

@@ -1,0 +1,80 @@
+name: e2e-openbsd
+
+# 验证 OpenBSD appliance：打开、newfs(FFS)、mount、写入、读回。
+# 用已发布的 easyfsmod-openbsd-disk（OpenBSD + easyvm-agent，q35+OVMF 固件自引导）。
+# 目标盘第二块 virtio 盘（OpenBSD 名 /dev/sd1，挂 /dev/sd1a）。
+# 在 KVM runner 上真起 OpenBSD appliance（qemu q35 + OVMF + user-net + easyvm-agent HTTP）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-openbsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + OVMF + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 启用 KVM + OVMF（可写 vars）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          chmod 644 /tmp/OVMF_CODE.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 准备 openbsd appliance 盘（本地）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/openbsd
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/openbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-openbsd-disk", d/"easyfsmod-openbsd.raw.zst"))
+          target=d/"easyfsmod-openbsd.raw"
+          with open(got,"rb") as f: magic=f.read(4)
+          if magic==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got!=target: got.rename(target)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 端到端 openbsd-ffs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          with Editor("/tmp/e", fs="openbsd-ffs") as ed:
+              ed.open(target).mkfs()          # disklabel -w -A /dev/rsd1 auto; newfs /dev/rsd1a
+              ed.mount()                      # mount /dev/sd1a /mnt
+              ed.write("/hello.txt", "EASYFSMOD-OPENBSD-OK")
+              got = ed.read("/hello.txt").decode()
+              assert got == "EASYFSMOD-OPENBSD-OK", got
+              ed.umount()
+              ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+          print("openbsd-ffs PASSED:", got)
+          PY

@@ -34,6 +34,8 @@ IMAGES = {
     # zfs/ufs 冲突；omnios appliance 用 illumos 自己的 zpool/zfs/ufs 工具。
     "illumos-zfs": ("omnios", "", ""),
     "illumos-ufs": ("omnios", "", ""),
+    # OpenBSD 用 q35+OVMF 从盘自引导（无 kernel）。根用 OpenBSD 自己的 newfs(FFS 4.2BSD)。
+    "openbsd-ffs": ("openbsd", "", ""),
 }
 
 
