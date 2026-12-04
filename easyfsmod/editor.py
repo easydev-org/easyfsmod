@@ -86,6 +86,10 @@ class Editor:
         self._accel = accel
         self._cpu = cpu
         self._mem = mem_mib
+        if self._appliance_name == "macos" and mem_mib == 2048:
+            # Recovery wants more than a BSD appliance; easyvm-macos boots Sonoma Recovery with 12 GiB.
+            # 2048 is the shared default, so lift it only for macOS unless the caller chose otherwise.
+            self._mem = 12288
         # 目标盘在 guest 里的设备名：Linux vda/vdb（根占 vda，目标 vdb）；FreeBSD vtbd0/vtbd1；
         # NetBSD ld0/ld1（根占 ld0，目标第二个 virtio-blk = ld1）。用错名字 mkfs/mount 会找不到设备。
         self._device = device or {
@@ -153,7 +157,13 @@ class Editor:
                              accel=self._accel, cpu=self._cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
                              macos_assets=self._macos_assets, macos_bootstrap=macos_bootstrap)
-        self.app.start()
+        if self._appliance_name == "macos":
+            # MEASURED (easyvm-macos): Recovery takes up to ~25 minutes from power-on to its network
+            # being up ("BOOT_BUDGET = 25*60"). Under user-net the agent only answers after the bootstrap
+            # runs, which is after XNU reaches rc.cdrom.sh — so a 6-minute wait is far too short.
+            self.app.start(agent_timeout=1800)
+        else:
+            self.app.start()
         self.agent = self.app.agent()
         if self._appliance_name == "macos":
             # the bootstrap wrote the target disk it picked; read it for mkfs addressing.
