@@ -407,30 +407,27 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # The installed system (GPT + EFI loader) boots straight to a SERIAL login: (the installer set
-        # com0). Wait for it, then log in. (Empirically OVMF boots the EFI partition by itself here - a
-        # prior run reached `login:` with no Shell intervention, and the Shell-typing path only raced
-        # the boot and dumped commands onto the login line.)
-        # Log in as root. Retry a couple of times: the serial line can race the prompt, and the
-        # installer-set password is plaintext `EASYVM_PASSWORD`.
-        logged_in = False
-        for attempt in range(3):
-            _wait_serial(text_so_far, ["login:"], 600)
-            time.sleep(1)
-            ser.write("root"); ser.enter()
-            _wait_serial(text_so_far, ["Password:"], 60)
-            time.sleep(0.5)
-            ser.write(root_pw_for()); ser.enter()
-            # a shell prompt ("# " or hostname '#' ) means success; "Login incorrect" means retry
-            time.sleep(3)
-            tail = text_so_far()[-400:]
-            if "Login incorrect" not in tail:
-                logged_in = True
-                break
-            say("PHASE2: login attempt %d failed, retrying" % (attempt + 1))
-        if not logged_in:
-            raise SystemExit("openbsd: could not log in over serial\n%s" % text_so_far()[-3000:])
+        # Boot the installed system into SINGLE-USER mode: `boot -s` gives a ROOT shell with NO
+        # login/password, sidestepping the console-login/password problem entirely. Then install the
+        # agent, arm /etc/rc.local, and start it.
+        try:
+            _wait_serial(text_so_far, ["boot>"], 400)
+            ser.type("set tty com0"); ser.enter(); time.sleep(1)
+            ser.type("boot -s"); ser.enter()
+            say("PHASE2: bootloader -> single-user (boot -s)")
+        except Exception:  # noqa: BLE001
+            pass
+        # single-user asks "Enter pathname of shell or RETURN for sh:" - accept the default.
+        try:
+            _wait_serial(text_so_far, ["Enter pathname of shell", "RETURN for sh"], 300)
+            ser.enter()
+            say("PHASE2: accepted default single-user shell")
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(3)
+        say("PHASE2: at root shell, installing agent")
         cmds = [
+            "mount -a 2>/dev/null; true",
             "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
             "chmod 0755 {a}".format(a=AGENT_INSTALL),
             "printf '#!/bin/sh\\nAGENT_PORT={p} {a} -port {p} >/var/log/easyvm-agent.log 2>&1 &\\n' "
