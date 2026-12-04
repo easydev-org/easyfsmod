@@ -234,11 +234,18 @@ class Editor:
                 "ufs": None, "ufs2": None, "zfs": None}.get(self.fs)
         if not need:
             return
+        # 装完工具后就地清理：apt 数据库/缓存 + 新装包里带的文档/翻译/man——让 appliance 盘保持干净。
+        # 这是「运行期装完工具后清理」，不是构建期：工具装进本盘（rw）后，包管理器数据库对后续运行无用。
+        from .slim import PKG_CLEAN
+        clean = "; ".join("rm -rf /%s" % p for p in PKG_CLEAN)
         self._must("command -v mkfs.%s >/dev/null 2>&1 || "
                    "(export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
                    "apt-get install -y --no-install-recommends %s)"
                    % (self.fs, need),
                    "确保 mkfs.%s 工具" % self.fs, timeout=15 * 60)
+        # 装好后（无论刚装还是已在）都清一次：幂等，且把 apt 期间长出的 lists/cache 清掉。
+        self.run("%s; rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/locale/* "
+                 "/usr/share/info/* 2>/dev/null; true" % clean, timeout=5 * 60)
 
     def mount(self, *, subvol: str | None = None) -> "Editor":
         """挂载目标到 mount_point。

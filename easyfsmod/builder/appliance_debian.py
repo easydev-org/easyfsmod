@@ -67,6 +67,12 @@ def build_debian_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     # 3) agent 二进制 + unit（纯文件）。
     inject_debian(tree, work)
 
+    # 3.5) 精简：删掉与「文件系统读写/挂载」无关的大目录（locale/doc/man/udev/apt 缓存/编辑器…）。
+    # appliance 只跑 agent + mkfs/mount，这些字节从不被触碰；删后 makefs 的盘与 zst 都显著变小。
+    # 见 easyfsmod.slim（一次删除一处，e2e 是反向证明）。
+    from ..slim import slim_and_report
+    slim_and_report(tree, "debian")
+
     # 4) mke2fs 成稀疏 ext4。appliance 只需几 GiB（fs 工具运行时装，ext4 base 自带）。
     size = size_mb or int(os.environ.get("EASYFSMOD_APPLIANCE_MB", "8192"))
     raw = work / "easyfsmod-debian.raw"

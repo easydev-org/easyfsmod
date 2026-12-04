@@ -66,7 +66,12 @@ MOUNT_POINT = "/Volumes/easyfsmod"
 # uses. The Recovery image is Apple's; the firmware is OpenCore + its OVMF; the agent is our darwin
 # build. None is republished here — the runtime image just carries the bytes.
 ASSETS = {
-    "recovery.dmg": "macos-recovery-sonoma",
+    # macOS 15 (Sequoia) recovery: MEASURED to boot to Recovery on this runner (easyvm-macos's
+    # macos-15 install succeeded 2026-12-02), whereas the 14 (Sonoma) image stalls mid-boot here
+    # (easyvm-macos's own macos-14 leg fails today with "the guest never reached the share"). APFS
+    # editing does not care which macOS userland runs, so we use the recovery that boots.
+    # Override with EASYFSMOD_MACOS_RECOVERY_TAG (e.g. macos-recovery-sonoma).
+    "recovery.dmg": os.environ.get("EASYFSMOD_MACOS_RECOVERY_TAG", "macos-recovery-sequoia"),
     "boot.img": "macos-firmware-15-boot",
     "macos.rom": "macos-firmware-15-rom",
     "macos.vars.template": "macos-firmware-15-vars",

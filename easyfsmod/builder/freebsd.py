@@ -500,6 +500,11 @@ def main() -> int:
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
 
+    # 精简：删掉与 fs 读写/挂载无关的目录（doc/man/locale/tests/games/headers/debug…），
+    # 让 makefs 的盘与 zst 显著变小。见 easyfsmod.slim；e2e 反向证明 fs 操作仍全绿。
+    from ..slim import slim_and_report
+    slim_and_report(root, "freebsd")
+
     # --- 3. the disk ------------------------------------------------------------------
     # = THE FREEBSD TOOLCHAIN'S OWN makefs, AND NO FALLBACK =============================
     #
@@ -609,6 +614,9 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
               password=os.environ.get("EASYVM_PASSWORD", "vmpass"))
     from .agent_inject import inject_freebsd
     inject_freebsd(root, work)
+
+    from ..slim import slim_and_report
+    slim_and_report(root, "freebsd")
 
     makefs = _freebsd_makefs(work)
     if makefs is None:
