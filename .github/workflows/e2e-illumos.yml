@@ -69,13 +69,12 @@ jobs:
           from easyfsmod import Editor
           target = "/tmp/e/target.qcow2"
           subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
-          # zpool create tank + zfs create + write/read（illumos 自己的 zpool/zfs）
+          # 先探测 illumos 里 virtio 盘的设备名（appliance 根盘 vs 目标盘），再选目标。
           with Editor("/tmp/e", fs="illumos-zfs") as ed:
-              ed.open(target).mkfs()                       # zpool create -f tank /dev/rdsk/c1t1d0
-              code,out = ed.run("zfs create tank/data")
-              assert code==0, out
-              code,out = ed.run("echo EASYFSMOD-ILLUMOS-OK > /tank/data/hello.txt; cat /tank/data/hello.txt")
-              assert code==0 and "EASYFSMOD-ILLUMOS-OK" in out, out
-              ed.close("/tmp/e/out.qcow2", format="qcow2")
-          print("illumos-zfs PASSED")
+              ed.open(target)
+              for c in ("ls -l /dev/rdsk", "iostat -En 2>/dev/null | head -40",
+                        "format </dev/null 2>&1 | head -40",
+                        "echo ---; ls -l /dev/dsk"):
+                  code,out = ed.run(c)
+                  print("=== %s (rc=%d) ===\n%s" % (c, code, out))
           PY

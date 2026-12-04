@@ -42,7 +42,8 @@ class Editor:
                  append: str | None = None,
                  mount_point: str = MOUNT_POINT, mem_mib: int = 2048,
                  accel: str | None = None, cpu: str | None = None,
-                 partition: int | str | None = None):
+                 partition: int | str | None = None,
+                 device: str | None = None):
         self.work = pathlib.Path(work)
         self.fs = fs
         self.mount_point = mount_point
@@ -72,10 +73,9 @@ class Editor:
         self._mem = mem_mib
         # 目标盘在 guest 里的设备名：Linux vda/vdb（根占 vda，目标 vdb）；FreeBSD vtbd0/vtbd1；
         # NetBSD ld0/ld1（根占 ld0，目标第二个 virtio-blk = ld1）。用错名字 mkfs/mount 会找不到设备。
-        self._device = {
+        self._device = device or {
             "freebsd": "/dev/vtbd1", "netbsd": "/dev/ld1",
-            # illumos/OmniOS: virtio-blk 盘是 /dev/dsk|rdsk/cXdYsY；appliance=c1t0d0，目标=c1t1d0。
-            # zpool/newfs 用原始设备 /dev/rdsk/c1t1d0。
+            # illumos/OmniOS: virtio-blk 盘名在 guest 里探测（见 _resolve_omnis_device）；先给占位。
             "omnios": "/dev/rdsk/c1t1d0",
         }.get(self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
