@@ -239,13 +239,11 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     server_ip = "10.0.2.2"
     hostname = "easyfsmod-openbsd"
     root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")
-    # Put a PRE-HASHED password in install.conf: encr_pwd() passes a `$6$...` string through untouched.
-    # This makes the login deterministic (the plaintext path wasn't taking on the serial console).
-    import subprocess as _sub
-    hashed = _sub.run(["openssl", "passwd", "-6", root_pw],
-                      capture_output=True, text=True, check=False).stdout.strip()
-    pw_for_conf = hashed if hashed.startswith("$6$") else root_pw
-    (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, pw_for_conf))
+    # PLAINTEXT password. install.sub's encr_pwd() passes a string through ONLY if it looks like a
+    # bcrypt hash ($2x$NN$...) or 13 asterisks; anything else (including a $6$ sha512 hash!) is run
+    # through `encrypt -b a`, i.e. bcrypt-encrypted. So plaintext is correct; a $6$ hash would be
+    # double-encrypted and login would fail.
+    (httpdir / "install.conf").write_text(_install_conf(server_ip, hostname, root_pw))
     fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
           httpdir / "easyvm-agent")
 
