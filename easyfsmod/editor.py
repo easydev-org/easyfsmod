@@ -156,7 +156,12 @@ class Editor:
         """
         self._ensure_mkfs_tool()
         from .appliance import mkfs_command
-        dev = self._resolve_device()   # omnios 会探测目标盘 cXtYd0；其它 fs 返回 self._device
+        # omnios 探测目标盘 cXtYd0；openbsd 的 mkfs 要用「整盘」/dev/sd1（mkfs_command 内部转 rsd+加a），
+        # 不能用 _resolve_device()（它给的是挂载用的 /dev/sd1a）；其它 fs 用 self._device。
+        if self._appliance_name == "openbsd":
+            dev = self._device
+        else:
+            dev = self._resolve_device()
         line = mkfs_command(self.fs, dev, label=label, extra=extra)
         self._must(line, "mkfs(%s)" % self.fs, timeout=2 * 60 * 60)
         return self
