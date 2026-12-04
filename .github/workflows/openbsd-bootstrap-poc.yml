@@ -86,6 +86,9 @@ jobs:
               run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/base79.tgz",
                   "fetch base79", t=1800)
               run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base79", t=1800)
+              # 内核 /bsd 在单独的 `bsd` set（不是 base79.tgz 里）；下载放到根。
+              run("ftp -o /mnt/nb/bsd https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/bsd", "fetch bsd kernel", t=600)
+              run("ls -l /mnt/nb/bsd", "verify /bsd")
               # appliance 自己就有 agent（/usr/local/bin/easyvm-agent），拷进新盘
               run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
               run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
