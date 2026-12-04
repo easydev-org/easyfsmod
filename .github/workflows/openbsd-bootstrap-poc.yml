@@ -64,7 +64,7 @@ jobs:
           import os, subprocess, time
           from easyfsmod import Editor
           newdisk = "/tmp/e/new.qcow2"
-          subprocess.run(["qemu-img","create","-f","qcow2",newdisk,"1G"],check=True)
+          subprocess.run(["qemu-img","create","-f","qcow2",newdisk,"8G"],check=True)
           with Editor("/tmp/e", fs="openbsd-ffs") as ed:
               ed.open(newdisk)
               dev = ed._device            # /dev/sd1
@@ -94,7 +94,7 @@ jobs:
               run("sync; umount /mnt/nb", "umount")
               run("installboot -p %s" % rdname, "installboot -p (make ESP fs)")
               run("installboot %s /usr/mdec/biosboot /usr/mdec/boot" % rdname, "installboot (write bootloader incl EFI)")
-              ed.close("/tmp/e/new.raw", format="raw", size_gib=1)
+              ed.close("/tmp/e/new.raw", format="raw", size_gib=8)
           print("bootstrap disk built")
           PY
       - name: 独立二启新盘验证 agent
