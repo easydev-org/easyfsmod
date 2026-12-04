@@ -89,6 +89,15 @@ jobs:
               # 内核 /bsd 在单独的 `bsd` set（不是 base79.tgz 里）；下载放到根。
               run("ftp -o /mnt/nb/bsd https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/bsd", "fetch bsd kernel", t=600)
               run("ls -l /mnt/nb/bsd", "verify /bsd")
+              # base79 的 /etc/rc.conf 默认 rc_configured=NO（安装器才会置 YES）；没有它 /etc/rc 不会进多用户，
+              # rc.local 不会跑。另外 OpenBSD 内核默认控制台是 VGA，bootloader 读 /etc/boot.conf 的
+              # `set tty com0` 才会把内核控制台切到串口。fstab 用 sd0a：二启时自举盘是唯一盘=sd0。
+              # （自举阶段它是 sd1，但那只用于写盘；二启单独引导时为 sd0。）
+              run("printf 'set tty com0\\n' > /mnt/nb/etc/boot.conf", "boot.conf (serial console)")
+              run("printf '/dev/sd0a / ffs rw 1 1\\n' > /mnt/nb/etc/fstab", "fstab")
+              run("printf 'rc_configured=YES\\nsshd_flags=NO\\nsendmail_flags=NO\\n' >> /mnt/nb/etc/rc.conf", "rc.conf rc_configured=YES")
+              run("printf 'easyfsmod-openbsd-boot\\n' > /mnt/nb/etc/myname", "myname")
+              run("printf 'dhcp\\n' > /mnt/nb/etc/hostname.vio0", "hostname.vio0 dhcp")
               # appliance 自己就有 agent（/usr/local/bin/easyvm-agent），拷进新盘
               run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
               run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
