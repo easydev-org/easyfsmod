@@ -213,8 +213,10 @@ class Editor:
             self._must(line, "mkfs(apfs)", timeout=60 * 30)
             return self
         # omnios 探测目标盘 cXtYd0；openbsd 的 mkfs 要用「整盘」/dev/sd1（mkfs_command 内部转 rsd+加a），
-        # 不能用 _resolve_device()（它给的是挂载用的 /dev/sd1a）；其它 fs 用 self._device。
-        if self._appliance_name == "openbsd":
+        # 不能用 _resolve_device()（它给的是挂载用的 /dev/sd1a）；netbsd 同理：mkfs_command 内部
+        # 把 /dev/ldN 转成 /dev/rldN 再拼 'a'，若传进去的已是 /dev/ld1a 会变成 /dev/rld1aa（实测
+        # `newfs /dev/rld1aad: No such file`）。所以 netbsd 也用整盘 self._device。
+        if self._appliance_name in ("openbsd", "netbsd"):
             dev = self._device
         else:
             dev = self._resolve_device()
