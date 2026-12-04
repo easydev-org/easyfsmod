@@ -326,7 +326,7 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
     MEASURED（POC run 47312677260 全绿）：整套命令 rc=0，二启进多用户 + agent answered。
     """
     import subprocess
-    from .. import Editor
+    from easyfsmod import Editor
 
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -396,7 +396,7 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         ed.close(str(out_raw), format="raw", size_gib=8)
 
     packed = out_raw.with_name(out_raw.name + ".zst")
-    run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(out_raw)], step="zstd")
+    subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(out_raw)], check=True)
     out_raw.unlink(missing_ok=True)
     say("bootstrap done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
     return packed
