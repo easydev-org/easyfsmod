@@ -78,7 +78,7 @@ jobs:
               # 无 label 盘没有整盘节点 /dev/rsd1；OpenBSD 预建了 rsd1a..p，其中 'c' 覆盖整盘。
               # fdisk/disklabel 用 /dev/rsd1c。
               rdname = "/dev/rsd1c"
-              run("fdisk -gy %s" % rdname, "fdisk -gy (default GPT)")
+              run("fdisk -gy -b 532480 %s" % rdname, "fdisk -gy -b 532480 (GPT+ESP space)")
               run("disklabel -w -A %s auto" % rdname, "disklabel")
               run("newfs /dev/rsd1a", "newfs root")
               run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
@@ -92,7 +92,8 @@ jobs:
               run("printf '#!/bin/sh\\nAGENT_PORT=47590 /usr/local/bin/easyvm-agent -port 47590 >/var/log/easyvm-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; chmod 755 /mnt/nb/etc/rc.local", "rc.local")
               run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easyvm-agent", "verify files")
               run("sync; umount /mnt/nb", "umount")
-              run("installboot -p %s" % rdname, "installboot -p (GPT/EFI)")
+              run("installboot -p %s" % rdname, "installboot -p (make ESP fs)")
+              run("installboot %s /usr/mdec/biosboot /usr/mdec/boot" % rdname, "installboot (write bootloader incl EFI)")
               ed.close("/tmp/e/new.raw", format="raw", size_gib=1)
           print("bootstrap disk built")
           PY
