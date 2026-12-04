@@ -155,8 +155,8 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         run(["truncate", "-s", "%dG" % size_gib, str(target)], step="truncate target")
 
     # the official install disk image (bootable: MBR + FFS with all sets)
-    img = fetch("%s/%s/amd64/install%s.img" % (MIRROR, VERSION, SETS_VER),
-                work / ("install%s.img" % SETS_VER))
+    img = fetch("%s/%s/amd64/install%s.iso" % (MIRROR, VERSION, SETS_VER),
+                work / ("install%s.iso" % SETS_VER))
 
     # HTTP server on :80 (the installer's default next-server port) serving:
     #   install.conf, sets (base79/bsd/bsd.mp), site79-<host>.tgz, index.txt, easyvm-agent
@@ -221,10 +221,12 @@ def _install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path) -> Non
         "-serial", "unix:%s,server=on,wait=off" % serial, "-display", "none",
         "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
         "-drive", "if=pflash,format=raw,file=%s" % v,
-        # install79.img is a bootable DISK (MBR+FFS): attach as a disk, firmware boots it -> sd0
-        "-drive", "file=%s,if=none,format=raw,readonly=on,id=inst" % img,
-        "-device", "virtio-blk-pci,drive=inst,bootindex=0",
-        # the blank target: sd1
+        # install79.iso is a bootable CD (EFI El Torito): attach as a CD so UEFI boots it. Its own
+        # bootloader reads /7.9/amd64/bsd.rd from the (unmodified) ISO and runs the installer; the
+        # SETS and response file come over HTTP, so the ISO is never modified.
+        "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=inst" % img,
+        "-device", "ide-cd,drive=inst,bootindex=0",
+        # the blank target (the only disk) = sd0
         "-drive", "file=%s,if=none,format=raw,id=target" % target,
         "-device", "virtio-blk-pci,drive=target,bootindex=1",
         "-netdev", "user,id=net0,hostname=%s" % HOSTNAME,
@@ -273,16 +275,25 @@ def _drive_serial(serial: pathlib.Path, console: pathlib.Path, proc) -> None:
                     break
     threading.Thread(target=pump, daemon=True).start()
 
-    sent = False
+    sent_ctty = False
+    sent_a = False
     deadline = time.time() + 2400
     while time.time() < deadline:
         if proc.poll() is not None:
             say("qemu exited (install finished & rebooted, -no-reboot)")
             break
-        txt = "".join(buf)
-        if not sent and "utoinstall" in txt[-4000:]:
+        tail = "".join(buf)[-4000:]
+        # 1) at the OpenBSD bootloader prompt, switch to the serial console and boot
+        if not sent_ctty and "boot>" in tail:
+            s.sendall(b"set tty com0\r"); time.sleep(0.3); s.sendall(b"\n")
+            time.sleep(0.5)
+            s.sendall(b"boot\r"); time.sleep(0.3); s.sendall(b"\n")
+            sent_ctty = True
+            say("sent 'set tty com0' + 'boot' at bootloader")
+        # 2) at the installer prompt, choose (A)utoinstall
+        if not sent_a and "utoinstall" in tail:
             s.sendall(b"A\r"); time.sleep(0.2); s.sendall(b"\n")
-            sent = True
+            sent_a = True
             say("sent A (autoinstall) over serial")
         time.sleep(1)
     else:
