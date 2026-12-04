@@ -79,7 +79,11 @@ jobs:
               # fdisk/disklabel 用 /dev/rsd1c。
               rdname = "/dev/rsd1c"
               run("fdisk -gy -b 532480 %s" % rdname, "fdisk -gy -b 532480 (GPT+ESP space)")
-              run("disklabel -w -A %s auto" % rdname, "disklabel")
+              # 自定义 disklabel 模板：只建一个 a 分区吃满整个 OpenBSD 分区。
+              # 默认 `-A auto` 会拆 / + swap + /usr + /var + /home...，根 a 只有 ~1GB，
+              # tar base79 到 /mnt/nb 会 file system full。/ 用 * 吃满。
+              run("printf '/ *\\n' > /tmp/dl", "disklabel template")
+              run("disklabel -w -A -T /tmp/dl %s auto" % rdname, "disklabel (single root)")
               run("newfs /dev/rsd1a", "newfs root")
               run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
               # 在 guest 内下载 base79（appliance 有 user-net）
