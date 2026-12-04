@@ -74,7 +74,10 @@ jobs:
                   print("=== %s (rc=%d) ===\n%s" % (what, code, out[-1500:]))
                   assert code==0, "%s failed: %s" % (what, out[-800:])
                   return out
-              run("fdisk -gy %s" % dev, "fdisk -gy (default GPT)")
+              run("sysctl hw.disknames; ls /dev/rsd1* /dev/sd1* 2>&1 || true", "diag disks")
+              # fdisk/disklabel 用 raw 整盘 /dev/rsdN；GPT 用 fdisk -gy
+              rdname = "/dev/rsd1"
+              run("fdisk -gy %s" % rdname, "fdisk -gy (default GPT)")
               run("disklabel -w -A %sc auto" % rd, "disklabel")
               run("newfs /dev/rsd1a", "newfs root")
               run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
