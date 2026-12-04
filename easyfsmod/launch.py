@@ -300,6 +300,7 @@ class Appliance:
             self._wait_qmp(timeout=30)
             return self
         deadline = time.time() + agent_timeout
+        _shot = 0
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 detail = ""
@@ -313,6 +314,16 @@ class Appliance:
                                  % (self.proc.returncode, detail, self._console_tail()))
             if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
                 return self
+            # macOS: the XNU console is on VGA, not the serial line, so a silent serial log says nothing
+            # about progress. A screendump every 60s lets a failed run be diagnosed (and the last frame
+            # is kept). Cheap and only in this mode.
+            if self.boot_mode == "macos":
+                _shot += 1
+                if _shot % 60 == 0:
+                    try:
+                        self.qmp("screendump", filename=str(self.work / "macos-screen.ppm"))
+                    except Exception:  # noqa: BLE001
+                        pass
             time.sleep(2)
         self.stop()
         detail = ""

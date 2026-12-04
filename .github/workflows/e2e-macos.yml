@@ -43,6 +43,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EASYFSMOD_APPLIANCE_DIR: /tmp/e
+          EASYFSMOD_MACOS_BOOT_SECONDS: "720"
         run: |
           set -eu
           mkdir -p /tmp/e && cd /tmp/e
@@ -62,3 +63,13 @@ jobs:
               ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
           print("apfs PASSED:", got)
           PY
+      - name: 失败时上传 Recovery 截屏（诊断用）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-screen
+          path: |
+            /tmp/e/macos-screen.ppm
+            /tmp/e/qemu-macos.stderr
+            /tmp/e/console.log
+          if-no-files-found: ignore

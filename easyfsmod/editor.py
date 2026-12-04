@@ -161,7 +161,7 @@ class Editor:
             # MEASURED (easyvm-macos): Recovery takes up to ~25 minutes from power-on to its network
             # being up ("BOOT_BUDGET = 25*60"). Under user-net the agent only answers after the bootstrap
             # runs, which is after XNU reaches rc.cdrom.sh — so a 6-minute wait is far too short.
-            self.app.start(agent_timeout=1800)
+            self.app.start(agent_timeout=float(os.environ.get("EASYFSMOD_MACOS_BOOT_SECONDS", "1800")))
         else:
             self.app.start()
         self.agent = self.app.agent()
