@@ -71,5 +71,7 @@ jobs:
           path: |
             /tmp/e/macos-screen.ppm
             /tmp/e/qemu-macos.stderr
+            /tmp/e/qemu-macos.cmdline
+            /tmp/e/macos-http.log
             /tmp/e/console.log
           if-no-files-found: ignore

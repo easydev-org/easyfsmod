@@ -206,12 +206,27 @@ class Appliance:
         if not self.macos_bootstrap or not self.macos_bootstrap.exists():
             raise SystemExit("easyfsmod: boot_mode=macos needs a bootstrap script")
         from .macos import OSK, CPU_MODEL, HTTP_PORT
+        # = THE ACCELERATOR IS NOT `kvm:tcg`. ============================================
+        #
+        # MEASURED: macOS Recovery under TCG takes HOURS (it reached only ~40% of the boot bar in
+        # twelve minutes and never finished inside a 30-minute budget), while the same image under
+        # KVM boots to the desktop in tens of seconds. `kvm:tcg` SILENTLY falls back to TCG when KVM is
+        # unavailable, so the guest looks "just slow" instead of broken. easyvm-macos hard-codes
+        # `-machine q35,accel=kvm`, and so do we: a macOS guest that cannot get KVM is an ERROR here,
+        # not a slow boot. `_check_accel()` already fails loudly for "kvm" without /dev/kvm.
+        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL") or "kvm"
+        if "tcg" in accel:
+            # an explicit opt-in is allowed (a developer without KVM) but it is never the default and
+            # it is never silent.
+            accel = accel
+        elif accel != "kvm":
+            accel = "kvm"
         return [
             "qemu-system-x86_64",
-            "-machine", "q35,accel=%s,vmport=off" % (self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")),
+            "-machine", "q35,accel=%s,vmport=off" % accel,
             "-m", str(self.mem_mib),
             "-cpu", CPU_MODEL,
-            "-smp", str(self.smp),
+            "-smp", "4,sockets=1,dies=1,cores=4,threads=1",
             "-serial", "file:%s" % self.console, "-display", "none",
             "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
             "-drive", "if=pflash,format=raw,readonly=on,file=%s" % a["macos.rom"],
@@ -235,6 +250,8 @@ class Appliance:
             "-rtc", "base=utc",
             "-smbios", "type=2",
             "-device", "virtio-vga",
+            "-audiodev", "none,id=snd0",
+            "-device", "usb-audio,bus=xhci.0,audiodev=snd0",
             "-device", "isa-applesmc,osk=%s" % OSK,
             "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d"
                        % (self.host_port, self.agent_port),
@@ -263,7 +280,13 @@ class Appliance:
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, directory=str(docroot), **kwargs)
             def log_message(self, *args):
-                pass
+                # record every guest fetch: a hit on easyfsmod-macos.sh proves the patched Recovery ran
+                # our bootstrap; a hit on the agent proves the bootstrap got that far.
+                try:
+                    with open(self.server.work / "macos-http.log", "a") as f:
+                        f.write((self.requestline or "") + "\n")
+                except Exception:  # noqa: BLE001
+                    pass
 
         try:
             httpd = socketserver.TCPServer(("127.0.0.1", HTTP_PORT), Handler)
@@ -271,6 +294,7 @@ class Appliance:
             raise SystemExit("easyfsmod: cannot bind 127.0.0.1:%d for macOS bootstrap: %s"
                              % (HTTP_PORT, e))
         httpd.allow_reuse_address = True
+        httpd.work = self.work          # type: ignore[attr-defined]
         self._httpd = httpd
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
@@ -279,6 +303,9 @@ class Appliance:
         if self.boot_mode == "macos":
             self._serve_http()
         cmd = self.argv()
+        if self.boot_mode == "macos":
+            # record the exact argv (accel visible) so a "slow" boot can be told apart from a TCG one.
+            (self.work / "qemu-macos.cmdline").write_text(" ".join(cmd) + "\n")
         # A STALE console makes a wait pass instantly on a machine that has not booted.
         try:
             os.unlink(self.console)
@@ -313,8 +340,7 @@ class Appliance:
                 raise SystemExit("easyfsmod: qemu exited early (%d).%s\n%s"
                                  % (self.proc.returncode, detail, self._console_tail()))
             if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
-                return self
-            # macOS: the XNU console is on VGA, not the serial line, so a silent serial log says nothing
+                return self            # macOS: the XNU console is on VGA, not the serial line, so a silent serial log says nothing
             # about progress. A screendump every 60s lets a failed run be diagnosed (and the last frame
             # is kept). Cheap and only in this mode.
             if self.boot_mode == "macos":
