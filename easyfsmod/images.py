@@ -30,6 +30,10 @@ IMAGES = {
     # NetBSD 同样 microvm + PVH 直启，virtio-blk 叫 ld0（根）/ ld1（目标），控制台 console=com。
     "ffs":   ("netbsd",  "kernel",  "root=ld0a console=com rw"),
     "ffs2":  ("netbsd",  "kernel",  "root=ld0a console=com rw"),
+    # illumos(OmniOS) 用 q35+OVMF 从盘自引导（无 kernel/无 -append）。独立命名避免与 FreeBSD 的
+    # zfs/ufs 冲突；omnis appliance 用 illumos 自己的 zpool/zfs/ufs 工具。
+    "illumos-zfs": ("omnis", "", ""),
+    "illumos-ufs": ("omnis", "", ""),
 }
 
 

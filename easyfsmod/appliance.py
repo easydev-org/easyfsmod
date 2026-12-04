@@ -28,6 +28,9 @@ FAMILY = {
     # NetBSD's native FFS (UFS2-compatible). Its `newfs`/`fsck_ffs`/`dumpfs` are in base.
     "ffs": "bsd",
     "ffs2": "bsd",
+    # illumos(OmniOS) appliance: its own zpool/zfs and newfs.
+    "illumos-zfs": "bsd",
+    "illumos-ufs": "bsd",
 }
 
 
@@ -68,4 +71,10 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # datasets under the pool; `Editor.mount()` is not meaningful for a bare pool, so a ZFS edit
         # uses `zpool`/`zfs mount` through `Editor.run`.
         return "zpool create -f%s tank %s%s" % (lab, device, x)
+    if fs == "illumos-zfs":
+        # illumos/OmniOS zpool over the raw device (/dev/rdsk/cXtYdZ).
+        return "zpool create -f%s tank %s%s" % (lab, device, x)
+    if fs == "illumos-ufs":
+        # illumos newfs over the raw device.
+        return "newfs%s %s%s" % (lab, device, x)
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)

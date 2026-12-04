@@ -197,3 +197,52 @@ jobs:
           docker build --build-arg APPLIANCE=netbsd -t "$IMG:netbsd" .
           docker push "$IMG:netbsd"
           echo "pushed $IMG:netbsd"
+
+  omnis-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    env:
+      APPLIANCE: omnis
+    steps:
+      - uses: actions/checkout@v4
+      # illumos(OmniOS) appliance 由 omnis-image.yml 发布到 ghcr；无 kernel（盘自带 bootloader，
+      # q35+OVMF 固件启动）。这里只拉盘，解压成 easyfsmod-omnis.raw。
+      - name: 从 ghcr 拉 omnis 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          d=pathlib.Path("appliance/omnis"); d.mkdir(parents=True, exist_ok=True)
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-omnis-disk", d/"easyfsmod-omnis.raw.zst")
+          PY
+      - name: 归整 build context：解压盘成 raw（omnis 无 kernel）
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, subprocess
+          d = pathlib.Path("appliance/omnis")
+          zst = d/"easyfsmod-omnis.raw.zst"; target = d/"easyfsmod-omnis.raw"
+          if zst.exists():
+              with open(zst,"rb") as f: magic=f.read(4)
+              if magic == b"\x28\xb5\x2f\xfd":
+                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
+                  zst.unlink()
+              else:
+                  zst.rename(target)
+          assert target.exists(), sorted(p.name for p in d.iterdir())
+          print("omnis 就绪:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: docker build + push (:omnis)
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMG=ghcr.io/easydev-org/easyfsmod
+          docker build --build-arg APPLIANCE=omnis -t "$IMG:omnis" .
+          docker push "$IMG:omnis"
+          echo "pushed $IMG:omnis"

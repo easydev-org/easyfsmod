@@ -94,6 +94,7 @@ btrfs 顶层有 `@`）。定位到分区后，btrfs 的子卷探测照常进行�
 ghcr.io/easydev-org/easyfsmod:debian    # ext4 / xfs / btrfs（也即 :latest）
 ghcr.io/easydev-org/easyfsmod:freebsd   # ufs / ufs2 / zfs
 ghcr.io/easydev-org/easyfsmod:netbsd    # ffs / ffs2（NetBSD 原生 FFSv2）
+ghcr.io/easydev-org/easyfsmod:omnis     # illumos-zfs / illumos-ufs（OmniOS, q35+OVMF 固件启动）
 ```
 
 用法（目标盘用 -v 挂进来，每次编辑按需起一次 appliance、用完关；qemu 不常驻，因为块设备不能运行中热插拔）：
