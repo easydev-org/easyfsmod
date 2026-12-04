@@ -74,7 +74,7 @@ jobs:
                   print("=== %s (rc=%d) ===\n%s" % (what, code, out[-1500:]))
                   assert code==0, "%s failed: %s" % (what, out[-800:])
                   return out
-              run("fdisk -gy -i 0 %s" % dev, "fdisk -gy (GPT)")
+              run("fdisk -gy %s" % dev, "fdisk -gy (default GPT)")
               run("disklabel -w -A %sc auto" % rd, "disklabel")
               run("newfs /dev/rsd1a", "newfs root")
               run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
