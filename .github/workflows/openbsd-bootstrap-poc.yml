@@ -90,6 +90,10 @@ jobs:
               run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/base79.tgz",
                   "fetch base79", t=1800)
               run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base79", t=1800)
+              # base79.tgz 不含 /etc 的账号/组数据库（master.passwd、group、pwd.db），也没有 motd、
+              # login.conf、hosts 等——这些由「安装器」从其 ramdisk 的 /etc 拷入（没有独立的 etc set）。
+              # 我们正跑在一个 OpenBSD appliance 里，直接用它的 /etc 作模板拷进去。
+              run("cp -Rp /etc/. /mnt/nb/etc/", "seed /etc from appliance", t=600)
               # 内核 /bsd 在单独的 `bsd` set（不是 base79.tgz 里）；下载放到根。
               run("ftp -o /mnt/nb/bsd https://cdn.openbsd.org/pub/OpenBSD/7.9/amd64/bsd", "fetch bsd kernel", t=600)
               run("ls -l /mnt/nb/bsd", "verify /bsd")
