@@ -433,31 +433,26 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # Boot single-user: `boot -s` -> root shell, no login/password. Accept the default shell, then
-        # WAIT for the `# ` root prompt and CONFIRM with a marker before sending any command.
-        try:
-            _wait_serial(text_so_far, ["boot>"], 400)
-            ser.type("set tty com0"); ser.enter(); time.sleep(1)
-            ser.type("boot -s"); ser.enter()
-            say("PHASE2: bootloader -> single-user (boot -s)")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            _wait_serial(text_so_far, ["Enter pathname of shell", "RETURN for sh", "(or RETURN)"], 300)
-            ser.enter()
-            say("PHASE2: accepted default single-user shell")
-        except Exception:  # noqa: BLE001
-            pass
-        # confirm we're at a root shell before typing the rest (send newline + expect '#')
-        ready = False
-        for _ in range(40):
-            ser.enter(); time.sleep(1)
-            if "# " in text_so_far()[-300:] or text_so_far().rstrip().endswith("#"):
-                ready = True
+        # Normal login with the (now hashed, deterministic) root password. No single-user needed.
+        logged_in = False
+        for attempt in range(4):
+            # dismiss any stale prompt
+            _wait_serial(text_so_far, ["login:"], 30)
+            ser.enter(); time.sleep(0.5)          # clear a partial line if any
+            _wait_serial(text_so_far, ["login:"], 30)
+            ser.write("root"); ser.enter()
+            _wait_serial(text_so_far, ["Password:"], 30)
+            time.sleep(0.5)
+            ser.write(root_pw_for()); ser.enter()
+            time.sleep(3)
+            tail = text_so_far()[-500:]
+            if "Login incorrect" not in tail and ("#" in tail or "$" in tail or text_so_far().rstrip().endswith("#")):
+                logged_in = True
                 break
-        if not ready:
-            say("PHASE2: no '#' prompt seen; proceeding anyway (tail: %r)"
-                % text_so_far()[-300:])
+            if "Login incorrect" in tail:
+                _wait_serial(text_so_far, ["login:"], 20)
+        if not logged_in:
+            say("PHASE2: normal login uncertain; tail=%r" % text_so_far()[-400:])
         say("PHASE2: at root shell, installing agent")
         cmds = [
             "mount -uw / 2>/dev/null; mount -a 2>/dev/null; true",
