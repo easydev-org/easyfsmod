@@ -50,7 +50,13 @@ MINIROOTFS = "alpine-minirootfs-%s.0-x86_64.tar.gz" % ALPINE_VER
 # The fs tools this appliance must have. `e2fsprogs` = mkfs.ext4/fsck.ext4; xfsprogs/btrfs-progs are
 # the others; `dosfstools` = mkfs.vfat (EFI partitions); `util-linux` = lsblk/blkid/partx/blockdev
 # (easyfsmod.editor uses these to find partitions without udev); `kmod` = modprobe (harmless).
-PACKAGES = ["e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "util-linux", "kmod"]
+# `alpine-base` IS REQUIRED: the minirootfs ships `/etc/inittab` that execs `/sbin/openrc`, but the
+# minirootfs itself carries NO openrc binary and no runlevel service links — without this package init
+# answers "not found" and the boot hangs before any service (measured: e2e-alpine ext4, no openrc
+# output, agent never connects). `alpine-base` is the tiny meta that completes a bootable alpine:
+# openrc + alpine-baselayout + the sysinit/boot/shutdown runlevel links. We list it first.
+PACKAGES = ["alpine-base", "e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "util-linux", "kmod",
+            "ifupdown-ng"]
 
 
 def say(m: str) -> None:
@@ -111,6 +117,16 @@ def build_alpine_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     link = boot / "networking"
     if not (link.exists() or link.is_symlink()):
         link.symlink_to("/etc/init.d/networking")
+
+    # enable a serial getty on ttyS0 (the qemu console) so a failed boot is diagnosable; the
+    # minirootfs leaves it commented out. The agent does not need it, but a silent console is the
+    # worst failure to debug.
+    inittab = tree / "etc/inittab"
+    if inittab.exists():
+        txt = inittab.read_text()
+        if "ttyS0" not in txt.replace("#ttyS0", ""):
+            txt += "\nttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100\n"
+            inittab.write_text(txt)
 
     # 4) the agent + its OpenRC service (v2 reverse channel).
     inject_alpine(tree, work)
