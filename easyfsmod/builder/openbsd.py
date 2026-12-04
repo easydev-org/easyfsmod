@@ -155,15 +155,25 @@ AGENT_PORT={port} {agent} -port {port} >/var/log/easyvm-agent.log 2>&1 &
 EOF
 chmod 0755 /etc/rc.local
 """.format(agent=AGENT_INSTALL, port=AGENT_PORT)
-    tgz = sets_dir / ("site%s-%s.tgz" % (sets_ver, hostname))
+    site_name = "site%s-%s.tgz" % (sets_ver, hostname)
+    tgz = sets_dir / site_name
     data = site.encode()
     with tarfile.open(tgz, "w:gz") as t:
         ti = tarfile.TarInfo("install.site")
         ti.size = len(data)
         ti.mode = 0o755
         t.addfile(ti, io.BytesIO(data))
-    # empty index.txt so `Set name(s)` can be `done` (autoinstall needs the file list)
-    (sets_dir / "index.txt").write_text("")
+    # THE LIST OF SETS COMES FROM SHA256 / index.txt. Serve the mirror's real ones and append our site
+    # tgz's hash to SHA256 so its name is listed (its signature won't match; autoinstall's
+    # `Continue without verification = yes` accepts that).
+    sha = fetch("%s/%s/amd64/SHA256" % (MIRROR, VERSION), sets_dir / "SHA256")
+    import hashlib
+    digest = hashlib.sha256(data).hexdigest()
+    with open(sha, "a") as f:
+        f.write("SHA256 (%s) = %s\n" % (site_name, digest))
+    # Do NOT serve index.txt: with a real SHA256 present the installer enumerates sets from it. An
+    # empty/hand-written index.txt made it report "found no sets".
+    (sets_dir / "index.txt").unlink(missing_ok=True)
 
 
 def _serial_pty(work: pathlib.Path, which: str) -> tuple[str, pathlib.Path]:
