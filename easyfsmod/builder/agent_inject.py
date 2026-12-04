@@ -14,18 +14,16 @@ import urllib.request
 
 AGENT_INSTALL = "/usr/local/bin/easyvm-agent"
 AGENT_PORT = 47590
-# = PINNED, NOT `latest` ================================================================
+# = THE REVERSE CHANNEL: -connect 10.0.2.2:<port> =======================================
 #
-# MEASURED: v0.0.8 (commit 35bc189, 2026-12-04) REMOVED the HTTP listening mode; the agent now speaks
-# ONLY the `-connect` reverse channel (the daemon's NAT-only model). easyfsmod has NO daemon: it runs
-# qemu directly and reaches the guest through `hostfwd`, i.e. it needs the agent to LISTEN on -port and
-# answer HTTP `/healthz /exec /file`. A `latest` pull therefore installs an agent that Fatals at boot
-# ("-connect host:port is required") and every rebuilt appliance stops answering.
-#
-# v0.0.7 is the last release with the HTTP server. Pin it so a rebuilt disk keeps the transport this
-# library actually uses; bump only when easyfsmod moves to a reverse channel too.
-AGENT_RELEASE = os.environ.get("EASYFSMOD_AGENT_RELEASE", "v0.0.7")
-RELEASE = ("https://github.com/easydev-org/easyvm-agent/releases/download/%s/" % AGENT_RELEASE)
+# easyvm-agent v0.0.8+ has ONE transport: it DIALS OUT (`-connect host:port`) and speaks protocol v2.
+# Under qemu user-net the guest reaches the host at 10.0.2.2 (slirp's host alias), so the unit bakes
+# `-connect 10.0.2.2:47590`; the host runs ReverseAgentServer on 127.0.0.1:47590 (see easyfsmod.agent).
+# `latest` is correct again — there is no HTTP-only build to avoid any more.
+AGENT_RELEASE = os.environ.get("EASYFSMOD_AGENT_RELEASE", "latest")
+RELEASE = ("https://github.com/easydev-org/easyvm-agent/releases/%s/download/" % AGENT_RELEASE)
+# The address the guest dials: 10.0.2.2 is qemu user-net's host loopback alias.
+AGENT_CONNECT = os.environ.get("EASYFSMOD_AGENT_CONNECT", "10.0.2.2:%d" % AGENT_PORT)
 
 
 def fetch_agent(work: pathlib.Path, goos: str) -> pathlib.Path:
@@ -67,12 +65,13 @@ def inject_debian(root: pathlib.Path, work: pathlib.Path) -> None:
     bindst.write_bytes(binary.read_bytes())
     bindst.chmod(0o755)
     # 3) systemd unit，放在 /usr/local/lib/systemd/system（systemd 搜索路径，debian/nixos 通用）。
+    #    v2 反向通道：agent 主动 dial 10.0.2.2:<port>（host 的 ReverseAgentServer 在此监听）。
     unit = (
-        "[Unit]\nDescription=easyvm-agent - HTTP agent for host-side disk editing\n"
-        "After=network.target\n\n"
-        "[Service]\nUser=root\nEnvironment=AGENT_PORT=%d\n"
-        "ExecStart=%s -port %d\nRestart=always\nRestartSec=1\n\n"
-        "[Install]\nWantedBy=multi-user.target\n" % (AGENT_PORT, AGENT_INSTALL, AGENT_PORT))
+        "[Unit]\nDescription=easyvm-agent - reverse-channel agent for host-side disk editing\n"
+        "After=network-online.target\nWants=network-online.target\n\n"
+        "[Service]\nUser=root\n"
+        "ExecStart=%s -connect %s\nRestart=always\nRestartSec=1\n\n"
+        "[Install]\nWantedBy=multi-user.target\n" % (AGENT_INSTALL, AGENT_CONNECT))
     _write(root / "usr/local/lib/systemd/system/easyvm-agent.service", unit)
     wants = root / "usr/local/lib/systemd/system/multi-user.target.wants"
     wants.mkdir(parents=True, exist_ok=True)
@@ -107,21 +106,21 @@ def inject_freebsd(root: pathlib.Path, work: pathlib.Path) -> None:
         "rcvar=\"easyvm_agent_enable\"\n"
         "\n"
         ": ${easyvm_agent_enable:=\"NO\"}\n"
-        ": ${easyvm_agent_port:=\"%d\"}\n"
+        ": ${easyvm_agent_connect:=\"%s\"}\n"
         "\n"
         "command=\"%s\"\n"
-        "command_args=\"-port ${easyvm_agent_port}\"\n"
+        "command_args=\"-connect ${easyvm_agent_connect}\"\n"
         "start_cmd=\"easyvm_agent_start\"\n"
         "\n"
         "easyvm_agent_start()\n"
         "{\n"
-        "    echo \"easyvm-agent: starting port ${easyvm_agent_port}\" > /dev/console\n"
-        "    AGENT_PORT=\"${easyvm_agent_port}\" /usr/sbin/daemon -f -p /var/run/easyvm_agent.pid \\\n"
+        "    echo \"easyvm-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
+        "    /usr/sbin/daemon -f -p /var/run/easyvm_agent.pid \\\n"
         "        -o /var/log/easyvm-agent.log ${command} ${command_args}\n"
         "}\n"
         "\n"
         "load_rc_config $name\n"
-        "run_rc_command \"$1\"\n" % (AGENT_PORT, AGENT_INSTALL))
+        "run_rc_command \"$1\"\n" % (AGENT_CONNECT, AGENT_INSTALL))
     rcd = root / "usr/local/etc/rc.d/easyvm_agent"
     _write(rcd, rcscript, mode=0o755)
 
@@ -156,21 +155,20 @@ def inject_netbsd(root: pathlib.Path, work: pathlib.Path) -> None:
         "rcvar=\"easyvm_agent\"\n"
         "\n"
         ": ${easyvm_agent:=NO}\n"
-        ": ${easyvm_agent_port:=%d}\n"
+        ": ${easyvm_agent_connect:=%s}\n"
         "\n"
         "command=\"%s\"\n"
-        "command_args=\"-port ${easyvm_agent_port}\"\n"
+        "command_args=\"-connect ${easyvm_agent_connect}\"\n"
         "start_cmd=\"easyvm_agent_start\"\n"
         "\n"
         "easyvm_agent_start()\n"
         "{\n"
-        "    echo \"easyvm-agent: starting port ${easyvm_agent_port}\" > /dev/console\n"
-        "    AGENT_PORT=\"${easyvm_agent_port}\" ${command} ${command_args} "
-        "> /var/log/easyvm-agent.log 2>&1 &\n"
+        "    echo \"easyvm-agent: connecting ${easyvm_agent_connect}\" > /dev/console\n"
+        "    ${command} ${command_args} > /var/log/easyvm-agent.log 2>&1 &\n"
         "}\n"
         "\n"
         "load_rc_config $name\n"
-        "run_rc_command \"$1\"\n" % (AGENT_PORT, AGENT_INSTALL))
+        "run_rc_command \"$1\"\n" % (AGENT_CONNECT, AGENT_INSTALL))
     rcd = root / "etc/rc.d/easyvm_agent"
     _write(rcd, rcscript, mode=0o755)
 

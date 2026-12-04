@@ -76,6 +76,8 @@ class Appliance:
         self._qmp = None
         self._httpd = None
         self._qemu_log = None
+        self._reverse = None
+        self._probe = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -138,7 +140,9 @@ class Appliance:
                       % (self.target, self.target_format),
             "-device", "virtio-blk-device,drive=target",
             # the agent's channel: user-net, host-local forward to the guest agent port
-            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
+            # user-net: the agent DIALS OUT to 10.0.2.2:<agent_port> (qemu maps 10.0.2.2 to the host
+            # loopback), where ReverseAgentServer listens. No hostfwd needed.
+            "-netdev", "user,id=agentnet",
             "-device", "virtio-net-device,netdev=agentnet",
             "-kernel", str(self.kernel),
             # FreeBSD 的 virtio 驱动需要 non-legacy MMIO（否则挂不到 vtbd0）；对 Linux 无害。
@@ -182,7 +186,7 @@ class Appliance:
                       % (self.target, self.target_format),
             "-device", "virtio-blk-pci,drive=target,bootindex=1",
             # the agent's channel
-            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
+            "-netdev", "user,id=agentnet",
             "-device", "virtio-net-pci,netdev=agentnet",
         ] + self.extra
 
@@ -299,9 +303,15 @@ class Appliance:
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     def start(self, *, agent_timeout: float = 360, wait_agent: bool = True) -> "Appliance":
-        from .agent import Agent
+        from .agent import Agent, HttpAgent, ReverseAgentServer
         if self.boot_mode == "macos":
             self._serve_http()
+            self._probe = lambda: HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz()
+        else:
+            # The Linux/BSD agent DIALS OUT (v2 reverse channel). Bind the host listener BEFORE qemu so
+            # the accept socket is ready when the guest's agent connects at boot.
+            self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
+            self._probe = self._reverse.healthz
         cmd = self.argv()
         if self.boot_mode == "macos":
             # record the exact argv (accel visible) so a "slow" boot can be told apart from a TCG one.
@@ -339,7 +349,7 @@ class Appliance:
                         pass
                 raise SystemExit("easyfsmod: qemu exited early (%d).%s\n%s"
                                  % (self.proc.returncode, detail, self._console_tail()))
-            if Agent("127.0.0.1", self.host_port, self.agent_token).healthz():
+            if self._probe():
                 return self            # macOS: the XNU console is on VGA, not the serial line, so a silent serial log says nothing
             # about progress. A screendump every 60s lets a failed run be diagnosed (and the last frame
             # is kept). Cheap and only in this mode.
@@ -359,8 +369,9 @@ class Appliance:
                 detail = "\n-- qemu stderr --\n" + (self.work / "qemu-macos.stderr").read_text(errors="replace")[-2000:]
             except Exception:  # noqa: BLE001
                 pass
-        raise SystemExit("easyfsmod: agent never answered on :%d (%.0fs).%s\n%s"
-                         % (self.host_port, agent_timeout, detail, self._console_tail()))
+        raise SystemExit("easyfsmod: agent never answered on :%s (%.0fs).%s\n%s"
+                         % (self.agent_port if self.boot_mode != "macos" else self.host_port,
+                            agent_timeout, detail, self._console_tail()))
 
     # ------------------------------------------------------------------ QMP (console control)
 
@@ -426,8 +437,12 @@ class Appliance:
         return self._console_tail(n)
 
     def agent(self):
-        from .agent import Agent
-        return Agent("127.0.0.1", self.host_port, self.agent_token)
+        if self.boot_mode == "macos":
+            from .agent import HttpAgent
+            return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
+        if getattr(self, "_reverse", None) is None:
+            raise SystemExit("easyfsmod: start() the appliance before asking for its agent")
+        return self._reverse.agent()
 
     def stop(self) -> None:
         if self.proc is None:
@@ -452,6 +467,13 @@ class Appliance:
             except Exception:  # noqa: BLE001
                 pass
             self._httpd = None
+        # stop the reverse agent listener (linux/bsd)
+        if getattr(self, "_reverse", None) is not None:
+            try:
+                self._reverse.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._reverse = None
         if self._qemu_log is not None:
             try:
                 self._qemu_log.close()

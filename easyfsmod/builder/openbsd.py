@@ -114,11 +114,12 @@ ftp -o {agent} http://10.0.2.2:80/easyvm-agent
 chmod 0755 {agent}
 cat > /etc/rc.local <<'EOF'
 #!/bin/sh
-AGENT_PORT={agent_port} {agent} -port {agent_port} >/var/log/easyvm-agent.log 2>&1 &
+# v2 reverse channel: dial the host (10.0.2.2 under qemu user-net)
+{agent} -connect 10.0.2.2:{agent_port} >/var/log/easyvm-agent.log 2>&1 &
 EOF
 chmod 0755 /etc/rc.local
 echo "easyfsmod: install.site installed agent + rc.local" > /dev/console
-""".format(agent=AGENT_INSTALL, port=agent_port, agent_port=AGENT_PORT)
+""".format(agent=AGENT_INSTALL, agent_port=AGENT_PORT)
     data = site.encode()
     tgz = httpdir / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME))
     with tarfile.open(tgz, "w:gz") as t:
@@ -383,9 +384,9 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
         run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && "
             "chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
-        run("printf '#!/bin/sh\\nAGENT_PORT=%d /usr/local/bin/easyvm-agent -port %d "
+        run("printf '#!/bin/sh\\n/usr/local/bin/easyvm-agent -connect 10.0.2.2:%d "
             ">/var/log/easyvm-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; "
-            "chmod 755 /mnt/nb/etc/rc.local" % (AGENT_PORT, AGENT_PORT), "rc.local")
+            "chmod 755 /mnt/nb/etc/rc.local" % AGENT_PORT, "rc.local")
         run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easyvm-agent",
             "verify files")
         run("sync; umount /mnt/nb", "umount")

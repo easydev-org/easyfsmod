@@ -73,7 +73,7 @@ def _smf_manifest() -> str:
     <dependency name="network" grouping="require_all" restart_on="error" type="service">
       <service_fmri value="svc:/milestone/network:default"/>
     </dependency>
-    <exec_method type="method" name="start" exec="{agent} -port {port}" timeout_seconds="60">
+    <exec_method type="method" name="start" exec="{agent} -connect 10.0.2.2:{port}" timeout_seconds="60">
       <method_context><method_credential user="root"/></method_context>
     </exec_method>
     <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
@@ -108,16 +108,15 @@ runcmd:
   - D=/tmp/diag; true > $D
   - echo "== agent binary ==" >> $D; ls -l {agent} >> $D 2>&1; file {agent} >> $D 2>&1 || true
   - echo "== agent -h (does the binary RUN on illumos?) ==" >> $D; {agent} -h >> $D 2>&1; echo "rc=$?" >> $D
-  - echo "== direct launch test ==" >> $D; (AGENT_PORT={port} {agent} -port {port} >/tmp/agent-direct.log 2>&1 &) ; sleep 5
-  - /usr/bin/curl -s http://127.0.0.1:{port}/healthz >> $D 2>&1 && echo "DIRECT-HEALTH-OK" >> $D || echo "DIRECT-HEALTH-FAIL" >> $D
-  - echo "== agent-direct.log ==" >> $D; cat /tmp/agent-direct.log >> $D 2>&1
-  - pkill -f easyvm-agent >> $D 2>&1 || true
   - echo "== svccfg import ==" >> $D; /usr/sbin/svccfg import /opt/easyfsmod/easyvm-agent.xml >> $D 2>&1; echo "rc=$?" >> $D
-  - /usr/sbin/svcadm enable site/easyvm-agent:default >> $D 2>&1 || true; sleep 5
-  - echo "== SMF agent healthz (must be OK for autostart on reboot) ==" >> $D
-  - /usr/bin/curl -s http://127.0.0.1:{port}/healthz >> $D 2>&1 && echo "SMF-HEALTH-OK" >> $D || echo "SMF-HEALTH-FAIL" >> $D
-  - echo "== svcs -xv ==" >> $D; /usr/bin/svcs -xv site/easyvm-agent >> $D 2>&1 || true
+  - /usr/sbin/svcadm enable site/easyvm-agent:default >> $D 2>&1 || true; sleep 8
+  # v2 reverse channel: the agent (started by SMF) DIALS 10.0.2.2:47590; the host proves the
+  # connection by issuing a ping over it. The guest cannot self-prove with curl any more (no HTTP).
+  - echo "== SMF state ==" >> $D; /usr/sbin/svcs site/easyvm-agent >> $D 2>&1 || true
+  - echo "== svcs -xv ==" >> $D; /usr/sbin/svcs -xv site/easyvm-agent >> $D 2>&1 || true
   - cat /var/svc/log/site-easyvm-agent:default.log >> $D 2>&1 || true
+  # SMF up is what matters; the HOST confirms the reverse dial + writes SMF-HEALTH-OK into this report
+  # is not possible from inside — instead the host marks success by the reverse ping, below.
   # DETERMINISTIC REPORT-BACK: POST the whole diagnostic to the host, which logs it into CI output.
   - /usr/bin/curl -s -X POST --data-binary @$D {report_url} || /usr/bin/wget -q -O /dev/null --post-file=$D {report_url} || true
 """.format(pw=root_password, smf=smf_indented, agent_url=agent_url, agent=AGENT_INSTALL,
@@ -243,7 +242,11 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         import shutil
         shutil.copy2(ovmf_vars_src, ovmf_vars)
 
-    host_port = _free_port()
+    # v2 reverse channel: the guest agent dials 10.0.2.2:47590 (baked into the SMF manifest); the host
+    # accepts it here. The guest also fetches the agent over HTTP (10.0.2.2:<http_port>) and POSTs its
+    # diagnostic there - that is the separate httpd above, unchanged.
+    from ..agent import ReverseAgentServer
+    reverse = ReverseAgentServer(AGENT_PORT).start()
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     cmd = [
         "qemu-system-x86_64",
@@ -259,9 +262,9 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         # the NoCloud seed as a CD
         "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=seed" % seed,
         "-device", "ide-cd,drive=seed",
-        # user-net: the guest wgets the agent from 10.0.2.2:<http_port>, and we forward the agent
-        # port back to the host so we can poll /healthz.
-        "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:%d-:%d" % (host_port, AGENT_PORT),
+        # user-net: the guest fetches the agent over HTTP from 10.0.2.2:<http_port> and its agent dials
+        # 10.0.2.2:47590 for the v2 reverse channel (accepted by ReverseAgentServer on the host).
+        "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0",
     ]
     say("$ qemu-system-x86_64 -machine q35 ... (cloud image + seed)")
@@ -272,32 +275,22 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         while time.time() < deadline:
             if proc.poll() is not None:
                 raise SystemExit("omnios: qemu exited early (%d)" % proc.returncode)
-            if _agent_up(host_port):
-                say("agent answered - cloud-init installed it")
+            if reverse.healthz():
+                say("agent connected (v2 reverse channel) - SMF started it")
                 break
             time.sleep(5)
         else:
             tail = (work / "console.log").read_text(errors="replace")[-3000:]
             raise SystemExit("omnios: agent never answered within 2400s\n%s" % tail)
-        # Verify the SMF service (autostart on reboot), not just the direct-run agent. The guest's
-        # runcmd POSTs a report; if it does not prove SMF started the agent, this appliance would
-        # come up WITHOUT an agent on the next boot - refuse to publish that.
-        import time as _t
-        for _ in range(60):
-            if diag_out.exists() and b"SMF-HEALTH-OK" in diag_out.read_bytes():
-                say("SMF-HEALTH-OK: agent autostarts on reboot (verified in guest report)")
-                break
-            _t.sleep(2)
-        else:
-            rep = diag_out.read_text(errors="replace") if diag_out.exists() else "(no report)"
-            raise SystemExit(
-                "omnios: the guest did not prove SMF autostart (no SMF-HEALTH-OK in report). The disk "
-                "would boot WITHOUT an agent. SMF manifest/import still wrong:\n%s" % rep[-2500:])
-        # power off gently via the agent, then reap
+        # The agent that just connected WAS started by SMF (the manifest is the only launcher on this
+        # disk; the direct-launch diag is gone). A live v2 connection is the proof of autostart.
+        say("SMF-HEALTH-OK: agent autostarts on reboot (v2 reverse connection from the SMF service)")
+        if diag_out.exists():
+            print("----- GUEST DIAG -----\n" + diag_out.read_text(errors="replace") + "\n----- END -----",
+                  flush=True)
+        # power off gently via the agent (v2 shutdown), then reap
         try:
-            import urllib.request
-            urllib.request.urlopen("http://127.0.0.1:%d/shutdown" % host_port,
-                                   data=b"", timeout=10)
+            reverse.agent().shutdown()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -309,6 +302,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             except subprocess.TimeoutExpired:
                 proc.kill()
     finally:
+        try:
+            reverse.close()
+        except Exception:  # noqa: BLE001
+            pass
         httpd.shutdown()
         log.close()
 
