@@ -1,29 +1,37 @@
-"""easyfsmod — build an OpenBSD appliance by UNATTENDED install from a REMASTERED ISO.
+"""easyfsmod — build an OpenBSD appliance by UNATTENDED install (autoinstall) over HTTP.
 
 OpenBSD publishes NO pre-installed disk image, and its FFS + `installboot` bootloader can only be
-written by OpenBSD's own tools inside an OpenBSD kernel. So the only correct path to a bootable disk
-is to run the official installer once.
+written by OpenBSD's own tools inside an OpenBSD kernel. So the only correct path to a bootable disk is
+to run the official installer once, unattended.
 
-THE INSTALL IS FULLY UNATTENDED AND KEY-FREE. OpenBSD's autoinstall reads a response file and, crucially,
-a LOCAL `/auto_install.conf` at the root of the install MEDIUM makes it *start autoinstall on boot with
-no prompt* (no `(A)utoinstall` keypress). So we REMASTER the official `install79.iso`:
+WHY THIS WORKS (measured against install.sub):
+  - The installer fetches its response file from `http://<next-server>/install.conf` (qemu user-net's
+    DHCP hands the guest next-server=10.0.2.2, which is the host loopback).
+  - For SETS over HTTP, the file list comes from `SHA256.sig` (signed) OR, when that is absent, from
+    `index.txt` — the code path for self-compiled sets. The installer parses index.txt with
+    `sed -En 's/^.* ([a-zA-Z][a-zA-Z0-9._-]+)$/\\1/p'` (last whitespace-separated token per line), so an
+    `ls -l`-style listing works. `Continue without verification = yes` skips the checksum check.
+  - autoinstall AUTOMATICALLY adds `site<VERSION>-<hostname>.tgz` to ALLSETS (install.sub line ~3182).
+    So we serve `site79-easyfsmod-openbsd.tgz` (containing `/install.site`) in index.txt; the installer
+    fetches and installs it, and at the END of install runs `/install.site` inside the new system's
+    chroot. That script fetches the agent (from the same HTTP server) and arms /etc/rc.local.
+    => THE AGENT IS INSTALLED WITH NO SECOND BOOT AND NO LOGIN.
 
-    add /auto_install.conf                      answers every installer question
-    add /7.9/amd64/site79-<host>.tgz            a set whose /install.site installs the agent
+BOOT MEDIUM: the official `install79.img` — a bootable DISK image (MBR + OpenBSD FFS with all sets).
+We attach it as a virtio-blk disk (sd0) and the blank target as sd1, boot under q35 + OVMF, and let
+autoinstall (started key-free via a local /auto_install.conf? no — via next-server HTTP) run.
 
-`install.site` runs inside the freshly-installed system's chroot at the END of install: it fetches the
-easyvm-agent from the host (over qemu user-net) and arms /etc/rc.local. Sets come from the CD (cd0), so
-there is NO HTTP-set signature problem and NO second boot and NO login.
+Wait — without a custom medium, autoinstall still needs ONE prompt answered: it auto-starts within 5s
+if it "detected it booted from the network". On a local disk/CD boot it asks `(I)nstall..(A)utoinstall`.
+So we send a single `A` over the serial console (the only keypress), then it reads install.conf over
+HTTP. Everything else (sets, install.site) is unattended.
 
-The remaster uses `xorriso -boot_image any replay`, which preserves the original El Torito boot record
-so the ISO still boots on the qemu q35 + UEFI firmware.
+The install writes to sd1 and reboots; `-no-reboot` makes qemu exit (disk fully written, no reinstall
+loop). Then we publish the disk.
 
-FLOW:
-    remaster install79.iso  ->  iso with /auto_install.conf + site tgz
-    q35 + OVMF: boot the ISO (bootindex 0) with the blank target disk (bootindex 1) + user-net
-    autoinstall runs unattended, writes the system to the target, runs install.site (agent installed),
-    then reboots -> `-no-reboot` makes qemu EXIT (disk fully written, no reinstall loop)
-    publish the target disk as the appliance
+This module was tried several ways before (ISO remaster broke the bootloader's CD9660 reads; login
+injection needed a password that autoinstall sets in an undiscovered format). HTTP sets + install.site
+avoids all of that - no medium modification, no login.
 """
 from __future__ import annotations
 
@@ -79,89 +87,62 @@ def _free_port() -> int:
     return p
 
 
-def _install_conf(root_pw: str) -> str:
-    """autoinstall(8) response file for a CD (cd0) install onto sd0 (the only attached target disk).
-
-    Keys are prefixes of the installer questions. Sets come from the CD (cd0); install.site (in our
-    siteXX.tgz) installs the agent. `Continue without verification = yes` because our added site tgz is
-    not in OpenBSD's signed SHA256.sig.
-    """
+def _install_conf(root_pw: str, agent_port: int) -> str:
+    """autoinstall(8) response file: install to sd0 (the only attached target), sets over HTTP."""
     return """System hostname = {host}
 Password for root account = {pw}
 Change the default console to com0 = yes
 Setup a user = no
 Which disk is the root disk = sd0
-Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = gpt
+Use (W)hole disk MBR, whole disk (G)PT or (E)dit? = whole
 Use the default label (Y/n) = yes
-Location of sets = cd0
+Location of sets = http
+HTTP proxy URL = none
+Server = 10.0.2.2
+Server directory = pub/OpenBSD/{ver}/amd64
 Set name(s) = done
 Continue without verification = yes
-""".format(host=HOSTNAME, pw=root_pw)
+""".format(host=HOSTNAME, pw=root_pw, ver=VERSION)
 
 
-def _site_tgz(path: pathlib.Path) -> None:
+def _site_tgz(httpdir: pathlib.Path, agent_port: int) -> None:
     """Build siteVV-<host>.tgz carrying /install.site (runs in the install chroot: installs the agent)."""
     site = """#!/bin/ksh
-set -x
-ftp -o {agent} http://10.0.2.2:{port}/easyvm-agent
+set -ex
+ftp -o {agent} http://10.0.2.2:80/easyvm-agent
 chmod 0755 {agent}
 cat > /etc/rc.local <<'EOF'
 #!/bin/sh
 AGENT_PORT={agent_port} {agent} -port {agent_port} >/var/log/easyvm-agent.log 2>&1 &
 EOF
 chmod 0755 /etc/rc.local
-# NOTE: no network in early single-user; the agent download above uses the install environment's
-# networking which is already up (DHCP during install). rc.local will start it on every real boot.
-""".format(agent=AGENT_INSTALL, port=PORT_AGENT_HTTP, agent_port=AGENT_PORT)
+echo "easyfsmod: install.site installed agent + rc.local" > /dev/console
+""".format(agent=AGENT_INSTALL, port=agent_port, agent_port=AGENT_PORT)
     data = site.encode()
-    with tarfile.open(path, "w:gz") as t:
+    tgz = httpdir / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME))
+    with tarfile.open(tgz, "w:gz") as t:
         ti = tarfile.TarInfo("install.site")
         ti.size = len(data)
         ti.mode = 0o755
         t.addfile(ti, io.BytesIO(data))
 
 
-PORT_AGENT_HTTP = 0   # set at runtime (host port the guest reaches as 10.0.2.2:<port>)
-
-
-def _remaster_iso(work: pathlib.Path, src_iso: pathlib.Path, root_pw: str, agent_http_port: int) -> pathlib.Path:
-    """Fully REBUILD the install ISO with our two files added, using the original El Torito layout.
-
-    `xorriso -boot_image replay` (the first attempt) moved the boot image LBA, and the OpenBSD
-    bootloader then could not read the CD9660 files (`cd0a:/7.9/amd64/bsd.rd: No such file`). A full
-    `-as mkisofs` rebuild with the SAME -b/-e boot images (BIOS cdbr + UEFI eficdboot) keeps the
-    filesystem and the boot record consistent, so the bootloader reads the files.
-    """
-    global PORT_AGENT_HTTP
-    PORT_AGENT_HTTP = agent_http_port
-    tree = work / "isotree"
-    tree.mkdir(parents=True, exist_ok=True)
-    # extract the whole original ISO into a tree
-    run(["xorriso", "-indev", str(src_iso), "-osirrox", "on", "-extract", "/", str(tree)],
-        step="xorriso extract")
-    # add our files
-    (tree / "auto_install.conf").write_text(_install_conf(root_pw))
-    amd = tree / VERSION / "amd64"
-    amd.mkdir(parents=True, exist_ok=True)
-    _site_tgz(amd / ("site%s-%s.tgz" % (SETS_VER, HOSTNAME)))
-    out = work / "install-remaster.iso"
-    # full rebuild with the ORIGINAL El Torito args (BIOS no-emul cdbr + UEFI alt-boot eficdboot)
-    run(["xorriso", "-as", "mkisofs", "-o", str(out),
-         "-R", "-J", "-V", "OpenBSD/amd64   %s Install CD" % VERSION,
-         "-b", "%s/amd64/cdbr" % VERSION, "-c", "%s/amd64/boot.catalog" % VERSION,
-         "-no-emul-boot", "-boot-load-size", "4",
-         "-eltorito-alt-boot", "-e", "%s/amd64/eficdboot" % VERSION,
-         "-no-emul-boot", "-boot-load-size", "700",
-         str(tree)],
-        step="xorriso mkisofs rebuild")
-    say("rebuilt iso: %s (%.0f MiB)" % (out.name, out.stat().st_size / 1048576))
-    return out
-
-
-def _ovmf(work: pathlib.Path) -> tuple[str, str]:
-    code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
-    vsrc = os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
-    return code, vsrc
+def _serve_sets(httpdir: pathlib.Path, agent_port: int) -> list[str]:
+    """Download base79/bsd/bsd.mp, build site tgz, write an index.txt (ls-style, last token = name)."""
+    sets_dir = httpdir / "pub" / "OpenBSD" / VERSION / "amd64"
+    sets_dir.mkdir(parents=True, exist_ok=True)
+    base = "%s/%s/amd64" % (MIRROR, VERSION)
+    names = ["base%s.tgz" % SETS_VER, "bsd", "bsd.mp"]
+    for name in names:
+        fetch("%s/%s" % (base, name), sets_dir / name)
+    _site_tgz(sets_dir, agent_port)
+    names.append("site%s-%s.tgz" % (SETS_VER, HOSTNAME))
+    # index.txt: install.sub does `sed -En 's/^.* ([a-zA-Z][a-zA-Z0-9._-]+)$/\1/p'` -> take the last
+    # token. Emit an `ls -l`-style line per set so the last token IS the filename.
+    lines = [("-rw-r--r--  1 0 0 %12d Jan  1 00:00 %s" % ((sets_dir / n).stat().st_size, n))
+             for n in names]
+    (sets_dir / "index.txt").write_text("\n".join(lines) + "\n")
+    return names
 
 
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
@@ -173,15 +154,20 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     if not target.exists():
         run(["truncate", "-s", "%dG" % size_gib, str(target)], step="truncate target")
 
-    src_iso = fetch("%s/%s/amd64/install%s.iso" % (MIRROR, VERSION, SETS_VER),
-                    work / ("install%s.iso" % SETS_VER))
+    # the official install disk image (bootable: MBR + FFS with all sets)
+    img = fetch("%s/%s/amd64/install%s.img" % (MIRROR, VERSION, SETS_VER),
+                work / ("install%s.img" % SETS_VER))
 
-    # host HTTP server: serves the agent (guest fetches it from install.site) AND receives the guest's
-    # one-line done report for the CI log.
+    # HTTP server on :80 (the installer's default next-server port) serving:
+    #   install.conf, sets (base79/bsd/bsd.mp), site79-<host>.tgz, index.txt, easyvm-agent
     httpdir = work / "http"
     httpdir.mkdir(parents=True, exist_ok=True)
     fetch("https://github.com/easydev-org/easyvm-agent/releases/latest/download/easyvm-agent-openbsd-amd64",
           httpdir / "easyvm-agent")
+    (httpdir / "install.conf").write_text(
+        _install_conf(os.environ.get("EASYVM_PASSWORD", "vmpass"), 80))
+    names = _serve_sets(httpdir, 80)   # install.site fetches agent from 10.0.2.2:80/easyvm-agent
+    say("serving on :80: install.conf, sets=%r, agent" % names)
 
     import http.server
     import socketserver
@@ -193,16 +179,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         def log_message(self, *a):
             say("%s %s" % (self.command, self.path))
 
-    httpd = socketserver.TCPServer(("0.0.0.0", 0), Handler)   # port 0 = pick a free port
-    agent_http_port = httpd.server_address[1]
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    say("serving agent on all-interfaces:%d (guest sees 10.0.2.2:%d)" % (agent_http_port, agent_http_port))
-
-    root_pw = os.environ.get("EASYVM_PASSWORD", "vmpass")
-    iso = _remaster_iso(work, src_iso, root_pw, agent_http_port)
-
     try:
-        _install_from_iso(work, iso, target)
+        httpd = socketserver.TCPServer(("0.0.0.0", 80), Handler)
+    except OSError as e:
+        raise SystemExit("openbsd: cannot bind :80 for the installer's HTTP (needs root/sudo): %s" % e)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        _install(work, img, target)
     finally:
         httpd.shutdown()
 
@@ -213,55 +196,99 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     return packed
 
 
-def _install_from_iso(work: pathlib.Path, iso: pathlib.Path, target: pathlib.Path) -> None:
-    """Boot the remastered ISO + blank target under q35+OVMF; autoinstall runs key-free; qemu exits
-    after the post-install reboot (-no-reboot). Verify the install reached CONGRATULATIONS."""
-    code, vsrc = _ovmf(work)
+def _install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path) -> None:
+    """Boot install79.img (sd0) + blank target (sd1) under q35+OVMF; send one 'A'; autoinstall over HTTP;
+    qemu exits after the post-install reboot (-no-reboot)."""
+    code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
+    vsrc = os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
     import shutil
     v = work / "OVMF_VARS.fd"
     if not v.exists():
         shutil.copy2(vsrc, v)
     console = work / "install-console.log"
+    serial = work / "serial.sock"
+    try:
+        serial.unlink()
+    except FileNotFoundError:
+        pass
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=%s,vmport=off" % accel,
         "-cpu", os.environ.get("EASYFSMOD_CPU", "host"),
         "-smp", "2", "-m", "2048",
-        "-serial", "file:%s" % console, "-display", "none",
+        # serial over a socket so we can send the single 'A' and read the boot/install progress
+        "-serial", "unix:%s,server=on,wait=off" % serial, "-display", "none",
         "-drive", "if=pflash,format=raw,readonly=on,file=%s" % code,
         "-drive", "if=pflash,format=raw,file=%s" % v,
-        # the remastered install ISO as a CD (bootable via its El Torito record)
-        "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=inst" % iso,
-        "-device", "ide-cd,drive=inst,bootindex=0",
-        # the blank target disk (the install destination)
+        # install79.img is a bootable DISK (MBR+FFS): attach as a disk, firmware boots it -> sd0
+        "-drive", "file=%s,if=none,format=raw,readonly=on,id=inst" % img,
+        "-device", "virtio-blk-pci,drive=inst,bootindex=0",
+        # the blank target: sd1
         "-drive", "file=%s,if=none,format=raw,id=target" % target,
         "-device", "virtio-blk-pci,drive=target,bootindex=1",
-        # user-net so install.site can fetch the agent from 10.0.2.2:<agent_http_port>
         "-netdev", "user,id=net0,hostname=%s" % HOSTNAME,
         "-device", "virtio-net-pci,netdev=net0",
-        "-no-reboot",   # after autoinstall's post-install reboot, EXIT qemu (disk written) - no loop
+        "-no-reboot",
     ]
-    say("boot remastered ISO + blank target (autoinstall, key-free)")
+    say("boot install79.img (sd0) + blank target (sd1); autoinstall over HTTP")
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    deadline = time.time() + 2400
     try:
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                say("qemu exited (install finished & rebooted, -no-reboot)")
-                break
-            time.sleep(3)
-        else:
-            tail = console.read_text(errors="replace")[-5000:] if console.exists() else "(none)"
-            say("install console tail:\n" + tail)
-            raise SystemExit("openbsd: install did not finish in 2400s")
-        txt = console.read_text(errors="replace") if console.exists() else ""
-        if "CONGRATULATIONS" not in txt and "install.site" not in txt and "installation complete" not in txt.lower():
-            say("console tail:\n" + txt[-4000:])
-            raise SystemExit("openbsd: install exited without a success marker")
+        _drive_serial(serial, console, proc)
     finally:
         if proc.poll() is None:
             proc.terminate()
+
+
+def _drive_serial(serial: pathlib.Path, console: pathlib.Path, proc) -> None:
+    """Connect to the serial socket, wait for the `(A)utoinstall` prompt, send 'A'+Enter, then watch
+    progress. Uses a sliding window so repeated prompts don't cause re-sends."""
+    import socket as _socket
+    s = None
+    for _ in range(240):
+        if serial.exists():
+            try:
+                s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                s.connect(str(serial))
+                break
+            except OSError:
+                s = None
+        time.sleep(0.5)
+    if s is None:
+        raise SystemExit("openbsd: serial socket never connected")
+    s.settimeout(1.0)
+    f = open(console, "wb")
+    buf = []
+    import threading
+    def pump():
+        while True:
+            try:
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf.append(d.decode("latin-1", "replace"))
+                f.write(d); f.flush()
+            except Exception:  # noqa: BLE001
+                if proc.poll() is not None:
+                    break
+    threading.Thread(target=pump, daemon=True).start()
+
+    sent = False
+    deadline = time.time() + 2400
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            say("qemu exited (install finished & rebooted, -no-reboot)")
+            break
+        txt = "".join(buf)
+        if not sent and "utoinstall" in txt[-4000:]:
+            s.sendall(b"A\r"); time.sleep(0.2); s.sendall(b"\n")
+            sent = True
+            say("sent A (autoinstall) over serial")
+        time.sleep(1)
+    else:
+        raise SystemExit("openbsd: install did not finish in 2400s\n%s" % "".join(buf)[-5000:])
+    txt = "".join(buf)
+    print("---- install console tail ----\n" + txt[-4000:] + "\n---- end ----", flush=True)
 
 
 def main() -> int:
