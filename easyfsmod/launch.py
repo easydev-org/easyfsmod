@@ -78,6 +78,7 @@ class Appliance:
         self._qemu_log = None
         self._reverse = None
         self._probe = None
+        self._agent_kind = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -139,10 +140,11 @@ class Appliance:
             "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
                       % (self.target, self.target_format),
             "-device", "virtio-blk-device,drive=target",
-            # the agent's channel: user-net, host-local forward to the guest agent port
-            # user-net: the agent DIALS OUT to 10.0.2.2:<agent_port> (qemu maps 10.0.2.2 to the host
-            # loopback), where ReverseAgentServer listens. No hostfwd needed.
-            "-netdev", "user,id=agentnet",
+            # the agent's channel. TWO shapes at once for a smooth migration:
+            #   - NEW agent (v0.0.8+): DIALS OUT to 10.0.2.2:<agent_port> -> ReverseAgentServer.
+            #   - OLD agent (<=v0.0.7): LISTENS on guest:<agent_port>; `hostfwd` reaches it over HTTP.
+            # Both cost nothing when unused; the probe below prefers the reverse channel.
+            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
             "-device", "virtio-net-device,netdev=agentnet",
             "-kernel", str(self.kernel),
             # FreeBSD 的 virtio 驱动需要 non-legacy MMIO（否则挂不到 vtbd0）；对 Linux 无害。
@@ -186,7 +188,7 @@ class Appliance:
                       % (self.target, self.target_format),
             "-device", "virtio-blk-pci,drive=target,bootindex=1",
             # the agent's channel
-            "-netdev", "user,id=agentnet",
+            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
             "-device", "virtio-net-pci,netdev=agentnet",
         ] + self.extra
 
@@ -308,10 +310,20 @@ class Appliance:
             self._serve_http()
             self._probe = lambda: HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz()
         else:
-            # The Linux/BSD agent DIALS OUT (v2 reverse channel). Bind the host listener BEFORE qemu so
-            # the accept socket is ready when the guest's agent connects at boot.
+            # Start BOTH transports so one build drives either agent version:
+            #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
+            #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
             self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
-            self._probe = self._reverse.healthz
+
+            def _probe():
+                if self._reverse is not None and self._reverse.healthz():
+                    self._agent_kind = "v2"
+                    return True
+                if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
+                    self._agent_kind = "http"
+                    return True
+                return False
+            self._probe = _probe
         cmd = self.argv()
         if self.boot_mode == "macos":
             # record the exact argv (accel visible) so a "slow" boot can be told apart from a TCG one.
@@ -437,8 +449,10 @@ class Appliance:
         return self._console_tail(n)
 
     def agent(self):
+        from .agent import HttpAgent
         if self.boot_mode == "macos":
-            from .agent import HttpAgent
+            return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
+        if getattr(self, "_agent_kind", None) == "http":
             return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
         if getattr(self, "_reverse", None) is None:
             raise SystemExit("easyfsmod: start() the appliance before asking for its agent")
