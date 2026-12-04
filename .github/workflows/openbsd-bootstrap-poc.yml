@@ -98,6 +98,10 @@ jobs:
               run("printf 'rc_configured=YES\\nsshd_flags=NO\\nsendmail_flags=NO\\n' >> /mnt/nb/etc/rc.conf", "rc.conf rc_configured=YES")
               run("printf 'easyfsmod-openbsd-boot\\n' > /mnt/nb/etc/myname", "myname")
               run("printf 'dhcp\\n' > /mnt/nb/etc/hostname.vio0", "hostname.vio0 dhcp")
+              # base79.tgz 不含 /dev 设备节点（安装器会跑 MAKEDEV 建）。缺 /dev/console 时 init 报
+              # "can't open /dev/console" 并卡住。在目标 /dev 里跑 MAKEDEV all（不 chroot，cwd 即目标 /dev）。
+              run("cd /mnt/nb/dev && sh MAKEDEV all", "MAKEDEV all")
+              run("ls -l /mnt/nb/dev/console /mnt/nb/dev/null 2>&1 || true", "verify dev")
               # appliance 自己就有 agent（/usr/local/bin/easyvm-agent），拷进新盘
               run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
               run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
