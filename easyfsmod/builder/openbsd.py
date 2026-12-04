@@ -102,6 +102,7 @@ Server = 10.0.2.2
 Server directory = pub/OpenBSD/{ver}/amd64
 Set name(s) = done
 Continue without verification = yes
+INSTALL.amd64 not found = yes
 """.format(host=HOSTNAME, pw=root_pw, ver=VERSION)
 
 
@@ -137,6 +138,11 @@ def _serve_sets(httpdir: pathlib.Path, agent_port: int) -> list[str]:
         fetch("%s/%s" % (base, name), sets_dir / name)
     _site_tgz(sets_dir, agent_port)
     names.append("site%s-%s.tgz" % (SETS_VER, HOSTNAME))
+    # install.sub requires INSTALL.$ARCH to be in the file list, else it asks "INSTALL.amd64 not
+    # found. Use sets found here anyway? [no]" and aborts in auto mode. Provide the real one.
+    inst_name = "INSTALL.amd64"
+    fetch("%s/INSTALL.amd64" % base, sets_dir / inst_name)
+    names.append(inst_name)
     # index.txt: install.sub does `sed -En 's/^.* ([a-zA-Z][a-zA-Z0-9._-]+)$/\1/p'` -> take the last
     # token. Emit an `ls -l`-style line per set so the last token IS the filename.
     lines = [("-rw-r--r--  1 0 0 %12d Jan  1 00:00 %s" % ((sets_dir / n).stat().st_size, n))
