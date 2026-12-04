@@ -433,27 +433,41 @@ def _phase2_agent(work: pathlib.Path, target: pathlib.Path) -> None:
         threading.Thread(target=pump, daemon=True).start()
         text_so_far = lambda: "".join(buf)
 
-        # Normal login with the (now hashed, deterministic) root password. No single-user needed.
+        # Normal login with the (hashed, deterministic) root password. Use a CURSOR so we only react to
+        # NEW output: scanning the whole buffer made every "login:" match forever and we typed
+        # root/password repeatedly -> "Login incorrect" x10.
+        idx = 0
+        def wait_new(needles, timeout):
+            nonlocal idx
+            end = time.time() + timeout
+            while time.time() < end:
+                s = "".join(buf)[idx:]
+                for n in needles:
+                    p = s.find(n)
+                    if p >= 0:
+                        idx += p + len(n)
+                        return True
+                time.sleep(0.3)
+            return False
+
         logged_in = False
         for attempt in range(4):
-            # dismiss any stale prompt
-            _wait_serial(text_so_far, ["login:"], 30)
-            ser.enter(); time.sleep(0.5)          # clear a partial line if any
-            _wait_serial(text_so_far, ["login:"], 30)
-            ser.write("root"); ser.enter()
-            _wait_serial(text_so_far, ["Password:"], 30)
-            time.sleep(0.5)
-            ser.write(root_pw_for()); ser.enter()
-            time.sleep(3)
-            tail = text_so_far()[-500:]
-            if "Login incorrect" not in tail and ("#" in tail or "$" in tail or text_so_far().rstrip().endswith("#")):
-                logged_in = True
+            if not wait_new(["login:"], 60):
                 break
-            if "Login incorrect" in tail:
-                _wait_serial(text_so_far, ["login:"], 20)
+            ser.write("root"); ser.enter()
+            if not wait_new(["Password:"], 30):
+                continue
+            ser.write(root_pw_for()); ser.enter()
+            time.sleep(2)
+            s = "".join(buf)[idx:]
+            if "Login incorrect" in s:
+                say("PHASE2: login attempt %d incorrect" % (attempt + 1))
+                continue
+            logged_in = True
+            break
         if not logged_in:
-            say("PHASE2: normal login uncertain; tail=%r" % text_so_far()[-400:])
-        say("PHASE2: at root shell, installing agent")
+            raise SystemExit("openbsd: could not log in (hashed pw)\n%s" % "".join(buf)[-2000:])
+        say("PHASE2: logged in, installing agent")
         cmds = [
             "mount -uw / 2>/dev/null; mount -a 2>/dev/null; true",
             "ftp -o {a} http://10.0.2.2/easyvm-agent".format(a=AGENT_INSTALL),
