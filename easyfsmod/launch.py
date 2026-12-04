@@ -38,14 +38,22 @@ class Appliance:
                  agent_port: int = AGENT_GUEST_PORT, extra: list[str] | None = None,
                  machine: str | None = None,
                  boot_mode: str = "direct",
-                 ovmf_code: str | None = None, ovmf_vars: str | None = None):
+                 ovmf_code: str | None = None, ovmf_vars: str | None = None,
+                 macos_assets: dict | None = None,
+                 macos_bootstrap: pathlib.Path | str | None = None):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         # boot_mode:
         #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - Linux, FreeBSD, NetBSD.
         #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos.
         #               In this mode `kernel` is unused; the appliance disk must be bootable.
+        #   "macos"     q35 + OpenCore(boot.img) + OVMF(rom/vars) + AppleSMC + a patched Recovery USB.
+        #               The Recovery runs our bootstrap, mounts the target APFS volume, and starts the
+        #               darwin agent; `appliance_disk` is unused and `macos_assets` names the pieces.
         self.boot_mode = boot_mode
+        # macOS assets: recovery.dmg / boot.img / macos.rom / macos.vars (full OVMF) / agent binary.
+        self.macos_assets = dict(macos_assets or {})
+        self.macos_bootstrap = pathlib.Path(macos_bootstrap) if macos_bootstrap else None
         self.kernel = pathlib.Path(kernel) if kernel else None
         self.appliance_disk = pathlib.Path(appliance_disk)
         self.target = pathlib.Path(target)
@@ -66,6 +74,7 @@ class Appliance:
         self.proc: subprocess.Popen | None = None
         self.host_port: int | None = None
         self._qmp = None
+        self._httpd = None
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -109,6 +118,8 @@ class Appliance:
 
         if self.boot_mode == "firmware":
             return self._argv_firmware()
+        if self.boot_mode == "macos":
+            return self._argv_macos()
         return self._argv_direct()
 
     def _argv_direct(self) -> list[str]:
@@ -174,8 +185,97 @@ class Appliance:
             "-device", "virtio-net-pci,netdev=agentnet",
         ] + self.extra
 
+    def _argv_macos(self) -> list[str]:
+        """q35 + OpenCore(boot.img) + OVMF(rom/vars) + AppleSMC, boot a patched Recovery as the APFS
+        appliance.
+
+        The pieces (see easyfsmod.macos.ASSETS): `boot.img` is OpenCore on a virtio disk (bootindex=0),
+        `macos.rom`/`macos.vars` are OpenCore's OVMF pflash pair, `recovery.dmg` is the patched
+        Recovery as a read-only USB disk, and the TARGET is the APFS disk we edit (bootindex=1). The
+        guest's recovery reaches the host at 10.0.2.2, where `start()` runs a small HTTP server that
+        serves the bootstrap + the darwin agent. The agent LISTENS on `agent_port`; user-net hostfwd
+        forwards it to a host-local port, exactly like every other appliance.
+        """
+        a = self.macos_assets
+        for key in ("boot.img", "macos.rom", "macos.vars", "recovery.dmg"):
+            if not a.get(key):
+                raise SystemExit("easyfsmod: boot_mode=macos needs macos_assets[%r]" % key)
+            if not pathlib.Path(a[key]).exists():
+                raise SystemExit("easyfsmod: missing macOS asset %s" % a[key])
+        if not self.macos_bootstrap or not self.macos_bootstrap.exists():
+            raise SystemExit("easyfsmod: boot_mode=macos needs a bootstrap script")
+        from .macos import OSK, CPU_MODEL, HTTP_PORT
+        return [
+            "qemu-system-x86_64",
+            "-machine", "q35,accel=%s,vmport=off" % (self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")),
+            "-m", str(self.mem_mib),
+            "-cpu", CPU_MODEL,
+            "-smp", str(self.smp),
+            "-serial", "file:%s" % self.console, "-display", "none",
+            "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
+            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % a["macos.rom"],
+            "-drive", "if=pflash,format=raw,file=%s" % a["macos.vars"],
+            # OpenCore: a small virtio disk the firmware boots first.
+            "-drive", "file=%s,format=raw,if=none,id=oc" % a["boot.img"],
+            "-device", "virtio-blk-pci,drive=oc,bootindex=0",
+            # the patched Recovery as a read-only USB disk.
+            "-drive", "file=%s,media=disk,if=none,id=rec,readonly=on" % a["recovery.dmg"],
+            "-device", "usb-storage,bus=xhci.0,drive=rec",
+            # the TARGET APFS disk we edit.
+            "-drive", "file=%s,if=none,format=%s,id=target" % (self.target, self.target_format),
+            "-device", "virtio-blk-pci,drive=target,bootindex=1",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-tablet,bus=xhci.0",
+            "-device", "usb-kbd,bus=xhci.0",
+            "-global", "ICH9-LPC.disable_s3=1",
+            "-global", "ICH9-LPC.disable_s4=1",
+            "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
+            "-rtc", "base=utc",
+            "-smbios", "type=2",
+            "-device", "virtio-vga",
+            "-device", "isa-applesmc,osk=%s" % OSK,
+            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d"
+                       % (self.host_port, self.agent_port),
+            "-device", "virtio-net-pci,netdev=agentnet,romfile=",
+        ] + self.extra
+
+    def _serve_http(self) -> None:
+        """Serve the bootstrap + the darwin agent to Recovery over user-net (guest -> 10.0.2.2).
+
+        Bound to 127.0.0.1 only; qemu's user-net maps 10.0.2.2 to the host loopback, so only the guest
+        reaches it. Content is what the bootstrap fetches by name.
+        """
+        import http.server
+        import socketserver
+        import threading
+        from .macos import HTTP_PORT, SCRIPT_NAME
+
+        docroot = self.work / "macos-http"
+        docroot.mkdir(parents=True, exist_ok=True)
+        (docroot / SCRIPT_NAME).write_bytes(self.macos_bootstrap.read_bytes())
+        agent = self.macos_assets.get("easyvm-agent-macos-amd64")
+        if agent and pathlib.Path(agent).exists():
+            (docroot / "easyvm-agent-macos-amd64").write_bytes(pathlib.Path(agent).read_bytes())
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=str(docroot), **kwargs)
+            def log_message(self, *args):
+                pass
+
+        try:
+            httpd = socketserver.TCPServer(("127.0.0.1", HTTP_PORT), Handler)
+        except OSError as e:
+            raise SystemExit("easyfsmod: cannot bind 127.0.0.1:%d for macOS bootstrap: %s"
+                             % (HTTP_PORT, e))
+        httpd.allow_reuse_address = True
+        self._httpd = httpd
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
     def start(self, *, agent_timeout: float = 360, wait_agent: bool = True) -> "Appliance":
         from .agent import Agent
+        if self.boot_mode == "macos":
+            self._serve_http()
         cmd = self.argv()
         # A STALE console makes a wait pass instantly on a machine that has not booted.
         try:
@@ -286,6 +386,13 @@ class Appliance:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
+        # stop the macOS bootstrap HTTP server, if any
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            self._httpd = None
         # 确认端口释放：给 OS 一点时间回收监听 socket，避免下一个实例 bind 同一端口失败。
         self.proc = None
         import time as _t

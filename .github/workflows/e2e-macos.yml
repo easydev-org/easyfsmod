@@ -1,0 +1,64 @@
+name: e2e-macos
+
+# 验证 macOS(APFS) appliance：把 macOS Recovery 当最小 macOS 启动盘，挂已有 APFS 卷，用 agent 读写。
+# 用运行期构建的 :macos 资产（patched Recovery + OpenCore boot.img/rom/vars + darwin agent）。
+# 目标盘是一张空 8G virtio 盘；bootstrap 发现没有 APFS 卷 -> Editor 用 diskutil eraseDisk 建卷再挂。
+# 在 KVM runner 上真起 Recovery（qemu q35 + OpenCore + OVMF + AppleSMC + user-net + darwin agent HTTP）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-macos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd curl
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 启用 KVM（无 /dev/kvm 直接失败，禁止静默 TCG）
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+      - name: 取 macOS 资产并 patch Recovery
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/macos
+          PYTHONUNBUFFERED=1 python3 -m easyfsmod.builder.macos --work /tmp/e/macos
+          ls -la /tmp/e/macos
+      - name: 端到端 apfs（读 + 写 + 读回）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"8G"],check=True)
+          with Editor("/tmp/e", fs="apfs") as ed:
+              ed.open(target)
+              # 空盘没有 APFS 卷：Editor.mount() 在 agent 会话里 eraseDisk 建卷再挂。
+              ed.mount()
+              ed.write("/hello.txt", "EASYFSMOD-MACOS-OK")
+              got = ed.read("/hello.txt").decode()
+              assert got == "EASYFSMOD-MACOS-OK", got
+              ed.umount()
+              ed.close("/tmp/e/out.raw", format="raw", size_gib=8)
+          print("apfs PASSED:", got)
+          PY

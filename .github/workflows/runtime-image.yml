@@ -294,3 +294,31 @@ jobs:
           docker build --build-arg APPLIANCE=openbsd -t "$IMG:openbsd" .
           docker push "$IMG:openbsd"
           echo "pushed $IMG:openbsd"
+
+  macos-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    env:
+      APPLIANCE: macos
+    steps:
+      - uses: actions/checkout@v4
+      # macOS 不是一张盘，而是一组文件：patched Recovery + OpenCore(boot.img/rom/vars) + darwin agent。
+      # 从 easydev-org/easyvm-macos 各 tag 拉，然后本地把 Recovery patch 成「跑我们的 bootstrap」。
+      - name: 拉 macOS 资产（easyvm-macos ghcr）+ patch Recovery
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+          PYTHONUNBUFFERED=1 python3 -m easyfsmod.builder.macos --work "$PWD/appliance/macos"
+          ls -la appliance/macos
+      - name: docker build + push (:macos)
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMG=ghcr.io/easydev-org/easyfsmod
+          docker build --build-arg APPLIANCE=macos -t "$IMG:macos" .
+          docker push "$IMG:macos"
+          echo "pushed $IMG:macos"

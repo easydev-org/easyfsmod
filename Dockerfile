@@ -39,6 +39,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps . \
 
 # 只 COPY 选中的那一套 appliance（盘 + 内核）到 /opt/easyfsmod/<APPLIANCE>/。
 # 8GiB 稀疏盘在 docker 层里被 gzip 压到几百 MiB（零块压没了，不会实体化）。
+# macOS 是一组文件（recovery.dmg + boot.img + macos.rom + macos.vars + agent），同样整目录 COPY。
 COPY appliance/${APPLIANCE}/ /opt/easyfsmod/${APPLIANCE}/
 
 WORKDIR /work

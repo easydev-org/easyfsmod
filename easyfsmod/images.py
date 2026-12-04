@@ -36,6 +36,10 @@ IMAGES = {
     "illumos-ufs": ("omnios", "", ""),
     # OpenBSD 用 q35+OVMF 从盘自引导（无 kernel）。根用 OpenBSD 自己的 newfs(FFS 4.2BSD)。
     "openbsd-ffs": ("openbsd", "", ""),
+    # APFS 用「最小 macOS Recovery 启动盘」当 appliance（q35 + OpenCore + OVMF + AppleSMC）。
+    # Recovery 只做一件事：同步 mount 已有 APFS 卷 → 起 darwin agent → host 用 file 读写。
+    # 它不是安装流程（不做 startosinstall / erase），只是一个最小的 macOS 用户态。
+    "apfs": ("macos", "", ""),
 }
 
 
@@ -49,6 +53,40 @@ def image_for(fs: str) -> dict:
     return {"appliance": appliance, "kernel_name": kern_name, "append": append}
 
 
+def macos_asset_paths(work: pathlib.Path | str | None = None) -> dict[str, pathlib.Path]:
+    """Locate the macOS appliance assets (recovery.dmg / boot.img / macos.rom / macos.vars / agent).
+
+    Looked up the same way as other appliances: <work>/macos/, then $EASYFSMOD_APPLIANCE_DIR/macos/.
+    Unlike the single-disk appliances this is a SET of files; a missing one is named so the deployment
+    can be fixed (the runtime :macos image carries all of them under /opt/easyfsmod/macos).
+    """
+    from .macos import ASSETS
+    roots = []
+    if work is not None:
+        roots.append(pathlib.Path(work) / "macos")
+    env = os.environ.get("EASYFSMOD_APPLIANCE_DIR")
+    if env:
+        roots.append(pathlib.Path(env) / "macos")
+    # publish name in ASSETS is `macos.vars.template`; on disk the runtime image may carry `macos.vars`.
+    disk_names = {"macos.vars.template": ("macos.vars", "macos.vars.template")}
+    for r in roots:
+        found: dict[str, pathlib.Path] = {}
+        for logical in ASSETS:
+            names = disk_names.get(logical, (logical,))
+            for n in names:
+                if (r / n).exists():
+                    found[logical] = r / n
+                    break
+        # the plausible minimum: recovery + boot + rom + vars + agent
+        if all(k in found for k in ASSETS):
+            return found
+    raise SystemExit(
+        "easyfsmod: 找不到 macOS appliance 资产（查过 %s）。\n"
+        "需要 recovery.dmg / boot.img / macos.rom / macos.vars / easyvm-agent-macos-amd64，"
+        "运行时 :macos 镜像已内置到 $EASYFSMOD_APPLIANCE_DIR/macos/。" %
+        ", ".join(str(r) for r in roots))
+
+
 def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> tuple[pathlib.Path, pathlib.Path]:
     """返回本地的 (appliance 盘, 内核) 路径。只找本地，不联网。
 
@@ -59,9 +97,9 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
     """
     kern_name = "vmlinuz" if appliance == "debian" else "kernel"
     raw_name = "easyfsmod-%s.raw" % appliance
-    # firmware appliances (openbsd/illumos) have NO kernel artifact: the appliance disk carries its
-    # own bootloader and the firmware boots it. kernel is then None.
-    needs_kernel = appliance not in ("openbsd", "illumos", "omnios")
+    # firmware appliances (openbsd/illumos/omnios/macos) have NO kernel artifact: the appliance disk
+    # carries its own bootloader (or, for macos, is a patched Recovery booted by OpenCore+OVMF).
+    needs_kernel = appliance not in ("openbsd", "illumos", "omnios", "macos")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)
