@@ -31,16 +31,49 @@ jobs:
           sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl xorriso
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: 构建 OpenBSD appliance（remastered ISO autoinstall + install.site 装 agent）
+      - name: 取母盘（已有 openbsd 盘）作自举母蛋；没有则回退 ISO autoinstall
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p img-obsd/openbsd
+          python3 - <<'PY'
+          import os, pathlib, subprocess, sys
+          from easyvm.oci import Registry
+          d=pathlib.Path("img-obsd/openbsd")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          try:
+              got=pathlib.Path(reg.pull("easyfsmod-openbsd-disk", d/"easyfsmod-openbsd.raw.zst"))
+          except Exception as e:  # noqa: BLE001
+              print("no mother disk (%s); fall back to ISO autoinstall" % e)
+              sys.exit(0)
+          t=d/"easyfsmod-openbsd.raw"
+          if open(got,"rb").read(4)==b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True)
+              got.unlink(missing_ok=True)
+          elif got!=t:
+              got.rename(t)
+          pathlib.Path("img-obsd/have-mother").write_text("1\n")
+          print("mother ready:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 自举 OpenBSD 盘（母盘 + 空白盘 → fdisk/disklabel/newfs/tar/installboot）
         env:
           EASYFSMOD_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
           EASYFSMOD_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
         run: |
           set -eu
-          sudo -E env "PATH=$PATH" \
-            "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
-            "EASYFSMOD_OVMF_CODE=$EASYFSMOD_OVMF_CODE" "EASYFSMOD_OVMF_VARS=$EASYFSMOD_OVMF_VARS" \
-            python3 easyfsmod/builder/openbsd.py --work "$PWD/img-obsd"
+          if [ -f img-obsd/have-mother ]; then
+            sudo -E env "PATH=$PATH" \
+              "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
+              "EASYFSMOD_OVMF_CODE=$EASYFSMOD_OVMF_CODE" "EASYFSMOD_OVMF_VARS=$EASYFSMOD_OVMF_VARS" \
+              python3 easyfsmod/builder/openbsd.py --work "$PWD/img-obsd" \
+                --bootstrap-mother "$PWD/img-obsd/openbsd/easyfsmod-openbsd.raw"
+          else
+            echo "::warning::无母盘，回退 ISO autoinstall（首次构建）"
+            sudo -E env "PATH=$PATH" \
+              "EASYFSMOD_ACCEL=$EASYFSMOD_ACCEL" "EASYFSMOD_CPU=$EASYFSMOD_CPU" \
+              "EASYFSMOD_OVMF_CODE=$EASYFSMOD_OVMF_CODE" "EASYFSMOD_OVMF_VARS=$EASYFSMOD_OVMF_VARS" \
+              python3 easyfsmod/builder/openbsd.py --work "$PWD/img-obsd"
+          fi
       - name: 推 OpenBSD 盘
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |

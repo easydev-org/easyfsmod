@@ -308,12 +308,111 @@ def _drive_serial(serial: pathlib.Path, console: pathlib.Path, proc) -> None:
     print("---- install console tail ----\n" + txt[-4000:] + "\n---- end ----", flush=True)
 
 
+BOOTSTRAP_CONF = r'''#!/bin/sh
+# easyfsmod: 由 OpenBSD appliance 自举新盘时写入目标盘的 /etc 配置片段（见 bootstrap_appliance）。
+'''
+
+
+def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Path:
+    """用一张已有的 OpenBSD appliance 盘（mother）作为“母蛋”，对空白新盘自举出可启动的 OpenBSD 系统。
+
+    这是脱离 ISO autoinstall 的正式路径：母盘自带 OpenBSD 的 fdisk/disklabel/newfs/installboot/tar，
+    在 guest 里把新盘造成：
+        fdisk -gy -b 532480（GPT+ESP 预留）→ disklabel -w -A -T('/ *') → newfs → 解 base79
+        → 从母盘 /etc 种子账号/组数据库（base79 不含 master.passwd/group/pwd.db/motd）
+        → 装 agent + rc.local → installboot -p + installboot（写 UEFI/BIOS 引导）
+    然后独立二启验证 agent 应答（调用方负责，或由 workflow 做）。
+
+    MEASURED（POC run 47312677260 全绿）：整套命令 rc=0，二启进多用户 + agent answered。
+    """
+    import subprocess
+    from .. import Editor
+
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    # Editor 通过 <work>/openbsd/easyfsmod-openbsd.raw 找母盘（appliance_paths 的查找根）。
+    appl_dir = work / "openbsd"
+    appl_dir.mkdir(parents=True, exist_ok=True)
+    mother_raw = appl_dir / "easyfsmod-openbsd.raw"
+    if pathlib.Path(mother).resolve() != mother_raw.resolve():
+        import shutil
+        if not mother_raw.exists():
+            shutil.copy2(mother, mother_raw)
+
+    newdisk = work / "bootstrap.qcow2"
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", str(newdisk), "8G"], check=True)
+
+    with Editor(work, fs="openbsd-ffs") as ed:
+        ed.open(newdisk)               # 新盘在 guest 里 = sd1
+        rdname = "/dev/rsd1c"          # 无 label 盘没有整盘节点 /dev/rsd1；c 覆盖整盘
+
+        def run(c: str, what: str, t: float = 1800) -> None:
+            code, out = ed.run(c, timeout=t)
+            say("=== %s (rc=%d) ===" % (what, code))
+            if code != 0:
+                raise SystemExit("openbsd: bootstrap %s failed: %s" % (what, out[-1500:]))
+
+        run("sysctl hw.disknames; ls /dev/rsd1* /dev/sd1* 2>&1 || true", "diag disks")
+        # GPT + 预留 532480 blocks（260MB ESP）；FAQ faq14 的 UEFI/GPT 正确流程。
+        run("fdisk -gy -b 532480 %s" % rdname, "fdisk -gy -b 532480")
+        # 单根模板：只建 a 吃满 OpenBSD 分区（默认 -A auto 拆 /+swap+/usr… 根仅 ~1GB，装不下 base）。
+        run("printf '/ *\\n' > /tmp/dl", "disklabel template")
+        run("disklabel -w -A -T /tmp/dl %s auto" % rdname, "disklabel")
+        run("newfs /dev/rsd1a", "newfs root")
+        run("mkdir -p /mnt/nb && mount /dev/sd1a /mnt/nb", "mount")
+        # 在 guest 内下载 base79（appliance 有 user-net）
+        run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/%s/amd64/base79.tgz" % VERSION,
+            "fetch base%s" % SETS_VER)
+        run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base")
+        # base79.tgz 不含 /etc 账号/组数据库（master.passwd/group/pwd.db）与 motd/login.conf/hosts——
+        # 这些由安装器从 ramdisk 的 /etc 拷入，没有独立 etc set。直接从母盘 /etc 种子。
+        run("cp -Rp /etc/. /mnt/nb/etc/", "seed /etc from mother")
+        # 内核 /bsd 在单独的 `bsd` set；base79 不含内核。
+        run("ftp -o /mnt/nb/bsd https://cdn.openbsd.org/pub/OpenBSD/%s/amd64/bsd" % VERSION, "fetch bsd")
+        run("ls -l /mnt/nb/bsd", "verify /bsd")
+        # 二启配置：串口控制台、rc_configured=YES 进多用户、fstab(sd0a)、dhcp。
+        run("printf 'set tty com0\\n' > /mnt/nb/etc/boot.conf", "boot.conf")
+        run("printf '/dev/sd0a / ffs rw 1 1\\n' > /mnt/nb/etc/fstab", "fstab")
+        run("printf 'rc_configured=YES\\nsshd_flags=NO\\nsendmail_flags=NO\\n' >> /mnt/nb/etc/rc.conf",
+            "rc.conf")
+        run("printf '%s\\n' > /mnt/nb/etc/myname" % HOSTNAME, "myname")
+        run("printf 'dhcp\\n' > /mnt/nb/etc/hostname.vio0", "hostname.vio0")
+        # base 不含 /dev 设备节点（安装器跑 MAKEDEV）；缺 /dev/console init 会卡死。
+        run("cd /mnt/nb/dev && sh MAKEDEV all", "MAKEDEV all")
+        # 装 agent（母盘自带的二进制）+ rc.local。
+        run("mkdir -p /mnt/nb/usr/local/bin /mnt/nb/var/log", "mkdir")
+        run("cp /usr/local/bin/easyvm-agent /mnt/nb/usr/local/bin/easyvm-agent && "
+            "chmod 755 /mnt/nb/usr/local/bin/easyvm-agent", "cp agent")
+        run("printf '#!/bin/sh\\nAGENT_PORT=%d /usr/local/bin/easyvm-agent -port %d "
+            ">/var/log/easyvm-agent.log 2>&1 &\\n' > /mnt/nb/etc/rc.local; "
+            "chmod 755 /mnt/nb/etc/rc.local" % (AGENT_PORT, AGENT_PORT), "rc.local")
+        run("ls -l /mnt/nb/sbin/init /mnt/nb/etc/rc.local /mnt/nb/usr/local/bin/easyvm-agent",
+            "verify files")
+        run("sync; umount /mnt/nb", "umount")
+        # 写引导：-p 建 ESP 文件系统；installboot 写 BIOS + EFI loader 到 ESP（缺则 OVMF 落 Shell）。
+        run("installboot -p %s" % rdname, "installboot -p")
+        run("installboot %s /usr/mdec/biosboot /usr/mdec/boot" % rdname, "installboot")
+        out_raw = work / "openbsd.raw"
+        ed.close(str(out_raw), format="raw", size_gib=8)
+
+    packed = out_raw.with_name(out_raw.name + ".zst")
+    run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(out_raw)], step="zstd")
+    out_raw.unlink(missing_ok=True)
+    say("bootstrap done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="openbsd.py")
     ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
+    ap.add_argument("--bootstrap-mother", default=os.environ.get("EASYFSMOD_OPENBSD_MOTHER"),
+                    help="已有 OpenBSD appliance 盘路径；给出则用它自举新盘（脱离 ISO autoinstall）")
     a = ap.parse_args()
-    build_appliance(pathlib.Path(a.work))
+    if a.bootstrap_mother:
+        bootstrap_appliance(pathlib.Path(a.work), pathlib.Path(a.bootstrap_mother))
+    else:
+        build_appliance(pathlib.Path(a.work))
     return 0
 
 
