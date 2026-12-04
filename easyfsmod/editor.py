@@ -154,7 +154,8 @@ class Editor:
         """
         self._ensure_mkfs_tool()
         from .appliance import mkfs_command
-        line = mkfs_command(self.fs, self._device, label=label, extra=extra)
+        dev = self._resolve_device()   # omnios 会探测目标盘 cXtYd0；其它 fs 返回 self._device
+        line = mkfs_command(self.fs, dev, label=label, extra=extra)
         self._must(line, "mkfs(%s)" % self.fs, timeout=2 * 60 * 60)
         return self
 
