@@ -63,6 +63,9 @@ jobs:
           subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
           du = "du -sk %s 2>/dev/null | sort -n | awk '{printf \"%%.0f MB\t%%s\\n\", $1/1024, $2}' | tail -%d"
           cmds = [
+            ("snapshots", "zfs list -t snapshot -o name,used,refer 2>/dev/null; echo '---'; zfs list -o name,used,refer,compressratio 2>/dev/null"),
+            ("zpool history", "zpool history 2>/dev/null | grep -iE 'snapshot|send|recv' | head -20"),
+            ("be list", "beadm list 2>/dev/null | head"),
             ("rootfs df", "df -h /"),
             ("du / top", du % ("/*", 25)),
             ("du /usr", du % ("/usr/*", 25)),
