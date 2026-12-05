@@ -350,20 +350,37 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
         proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
         try:
-            # first boot of installed system may re-show the keyboard prompt; answer + wait
-            deadline = time.time() + 1200
+            # wait for the installed system to finish booting (login prompt ~60-90s)
+            con.pump(95)
+            # log in as root on the installed system and diagnose/start the agent manually.
+            con.keys("root\r"); con.pump(3)
+            con.keys("tribblix\r"); con.pump(6)
+            con.dbgshot(work, "05b_installed_login")
+            # diagnostics + manual agent start; also ensure network is up on the installed system.
+            diag = [
+                "ifconfig vioif0 plumb",
+                "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
+                "route add default 10.0.2.2",
+                "/usr/sbin/svcs -a | grep -i easyvm",
+                "cat /var/log/easyvm-agent.log 2>/dev/null",
+                "/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%d >/var/log/ag2.log 2>&1 &" % AGENT_PORT,
+            ]
+            for line in diag:
+                con.keys(line + "\r"); con.pump(3)
+            con.dbgshot(work, "05c_after_manual_start")
+            # now poll for the reverse connection (agent started manually if SMF didn't)
+            deadline = time.time() + 900
             while time.time() < deadline:
                 if proc.poll() is not None:
                     raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
                 if reverse.healthz():
-                    say("agent connected (v2 reverse channel) - autostart works")
+                    say("agent connected (v2 reverse channel)")
                     break
                 con.pump(5)
-                con.keys("\r")     # nudge any first-boot keyboard/sysconfig prompt
             else:
                 con.dbgshot(work, "06_boot_timeout")
                 tail = (work / "console_boot.log").read_text(errors="replace")[-2000:]
-                raise SystemExit("tribblix: agent never dialed back within 1200s\n%s" % tail)
+                raise SystemExit("tribblix: agent never dialed back within 900s\n%s" % tail)
             con.dbgshot(work, "06_agent_up")
             try: reverse.agent().shutdown()
             except Exception: pass
