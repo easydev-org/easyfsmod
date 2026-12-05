@@ -71,6 +71,14 @@ jobs:
           try:
               a = app.agent()
               print("agent info:", a.info().get("os"), a.info().get("version"))
+              # the debian appliance does not preinstall e2fsprogs (installed on first fs use in Editor);
+              # for this raw POC install it once over user-net before the hotplug loop.
+              code,out=a.exec("command -v mkfs.ext4 >/dev/null 2>&1 || "
+                              "(apt-get update -y >/dev/null 2>&1 && "
+                              "apt-get install -y --no-install-recommends e2fsprogs util-linux)",
+                              timeout=600)
+              assert code==0, out
+              print("mkfs.ext4 ready")
               ed = Editor.__new__(Editor)   # borrow file helpers by attaching the agent
               ed.agent = a
               ed.mount_point = "/mnt"
