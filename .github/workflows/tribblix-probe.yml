@@ -1,0 +1,48 @@
+name: tribblix-probe
+
+# TEMP: boot the Tribblix minimal ISO under q35+OVMF with a serial console and capture what happens.
+# Goal: learn the console/autologin behaviour and confirm we can reach a shell + run the installer
+# unattended. No changes to the repo. Normal action.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl
+      - name: 起 Tribblix minimal ISO，抓串口 console
+        run: |
+          set -eu
+          mkdir -p /tmp/t
+          cd /tmp/t
+          echo "downloading minimal ISO..."
+          curl -sSL --retry 3 -o tribblix.iso https://iso.tribblix.org/iso/tribblix-0m41.2-minimal.iso
+          ls -la tribblix.iso
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd OVMF_VARS.fd
+          truncate -s 8G disk.raw
+          qemu-img create -f qcow2 target.qcow2 8G
+          echo "booting ISO (q35+OVMF, serial to file, 180s)..."
+          timeout 180 qemu-system-x86_64 \
+            -machine q35,accel=kvm:tcg,vmport=off -cpu host -smp 2 -m 2048 \
+            -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+            -drive file=tribblix.iso,media=cdrom,readonly=on,if=none,id=cd \
+            -device ide-cd,drive=cd,bootindex=0 \
+            -drive file=target.qcow2,if=none,format=qcow2,id=hd \
+            -device virtio-blk-pci,drive=hd,bootindex=1 \
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+            -serial file:console.log -display none -no-reboot || true
+          echo "===== CONSOLE (last 200 lines) ====="
+          tail -200 console.log || true
+          echo "===== grep boot/login hints ====="
+          grep -aiE "login|tribblix|boot|grub|welcome|install" console.log | tail -40 || true
