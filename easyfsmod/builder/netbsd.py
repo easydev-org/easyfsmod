@@ -200,14 +200,16 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
         if r.returncode != 0:
             raise SystemExit("untar rescue: %s" % r.stderr[-400:])
 
-    # convenience PATH: /bin /sbin entries -> /rescue/rescue (dispatches on argv[0]).
+    # convenience PATH: /bin /sbin entries -> the REAL applet under /rescue (NetBSD's rescue is a set
+    # of HARD LINKS to one inode; there is NO `/rescue/rescue` name, unlike FreeBSD). Link to
+    # `/rescue/<applet>` itself — which exists — not to a nonexistent `/rescue/rescue`.
     rescue_dir = root / "rescue"
-    names = [p.name for p in rescue_dir.iterdir() if p.name not in ("rescue", "init.bak")]
+    names = [p.name for p in rescue_dir.iterdir() if p.name not in ("init.bak", "oinit")]
     for a in names:
         for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
             link = root / d / a
             if not link.exists() and not link.is_symlink():
-                link.symlink_to("/rescue/rescue")
+                link.symlink_to("/rescue/" + a)
 
     # minimal /etc — NetBSD init runs /etc/rc; replace it (no rc.subr/rc.d needed).
     from .freebsd import _write_text
@@ -236,6 +238,21 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
     agent = fetch_agent(work, "netbsd")
     (root / "usr/local/bin/easyvm-agent").write_bytes(agent.read_bytes())
     (root / "usr/local/bin/easyvm-agent").chmod(0o755)
+
+    # init opens /dev/console (and friends) BEFORE /etc/rc runs, so these must exist as device nodes in
+    # the tree (makefs preserves them). NetBSD majors: 0=console/null (cty), 1=mem (null 1,3 etc).
+    import os as _os
+    devs = {
+        "console": (0, 0), "null": (1, 3), "zero": (1, 5), "random": (1, 8),
+        "tty": (0, 1), "klog": (1, 6), "kern": (1, 4),
+    }
+    for name, (maj, minr) in devs.items():
+        p = root / "dev" / name
+        if not p.exists():
+            try:
+                _os.mknod(str(p), 0o666 | 0o020000, _os.makedev(maj, minr))
+            except OSError as e:
+                say("WARNING: mknod /dev/%s: %s (build container needs MKNOD)" % (name, e))
 
     from .freebsd import _freebsd_makefs, _check_ufs2_superblock
     makefs = _freebsd_makefs(work)
