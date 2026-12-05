@@ -239,9 +239,7 @@ class Editor:
         deadline = __import__("time").time() + 40
         while base and __import__("time").time() < deadline:
             try:
-                if self._appliance_name == "omnios":
-                    self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
-                             timeout=30)
+                # NOTE: no devfsadm in detach for illumos — it races the re-enumeration; attach runs it.
                 # compare BARE names on both sides: FreeBSD's list holds `/dev/da0`, not `da0`.
                 if base not in {_bare(x) for x in self._guest_disk_list()}:
                     break
