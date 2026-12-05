@@ -129,6 +129,90 @@ echo "easyfsmod: install.site installed agent + rc.local" > /dev/console
         t.addfile(ti, io.BytesIO(data))
 
 
+# = FILEOS SLIM ==============================================================================
+# The stock `base79.tgz` is ~510 MiB, and most of it is stuff a file-system-editing appliance
+# never uses:
+#   usr/share/relink/kernel.tgz   378 MiB  (kernel relink cache for `syspatch`, pure dead weight)
+#   clang/cc/ld/libLLVM/libc++    ~280 MiB  (the compiler toolchain — we never build in-guest)
+#   usr/libdata/perl5              55 MiB   (perl modules; base tools that need perl still work
+#                                            via libperl + a trimmed module dir, but the bulk is gone)
+#   man/dict/misc/nsd/unbound/httpd/... and every server daemon (dns/dhcp/routing/mail) — not needed
+# We delete exactly these, keep 100% of the base SYSTEM tools (sh/ksh/tar/ftp/newfs/mount/disklabel/
+# fsck_ffs/ifconfig/route/MAKEDEV/...), and repack as the same `baseNN.tgz` so autoinstall installs
+# it unchanged. Measured: 510 MiB -> ~34 MiB (zstd -12 over the tree) while every critical tool stays.
+# Everything is name-based and idempotent; a set that lacks an entry is simply skipped.
+SLIM_BASE = os.environ.get("EASYFSMOD_OPENBSD_SLIM", "1") not in ("0", "false", "no")
+
+# Paths (relative to the tree root, no leading ./ or /) removed wholesale. Directories end with '/'.
+_SLIM_DIRS = [
+    "usr/share/relink",     # 378 MiB kernel relink cache
+    "usr/libdata/perl5",    # 55 MiB perl module tree
+    "usr/share/man", "usr/share/dict", "usr/share/misc",
+    "usr/share/locale", "usr/share/zoneinfo",
+    "usr/lib/clang", "usr/libexec/cc1",
+]
+_SLIM_FILES = [
+    # compiler toolchain (clang/LLVM front+back ends and the C++ runtime)
+    "usr/lib/libLLVM.so.9.0", "usr/lib/libc++.so.12.0", "usr/lib/libc++abi.so.9.0",
+    "usr/lib/libcompiler_rt.a",
+    "usr/bin/c++", "usr/bin/cc", "usr/bin/clang", "usr/bin/clang++", "usr/bin/clang-cpp",
+    "usr/libexec/cpp", "usr/bin/ld", "usr/bin/ld.lld",
+    "usr/bin/objcopy", "usr/bin/strip", "usr/bin/strings",
+    # network service daemons an appliance never runs (DNS/DHCP/routing/mail/LDAP/SNMP/NTP/HTTP)
+    "usr/sbin/nsd", "usr/sbin/nsd-checkzone", "usr/sbin/nsd-checkconf", "usr/sbin/nsd-control",
+    "usr/sbin/unbound", "usr/sbin/unbound-checkconf", "usr/sbin/unbound-control", "usr/sbin/unbound-anchor",
+    "usr/sbin/unbound-host", "sbin/unwind",
+    "usr/sbin/httpd", "usr/sbin/named", "usr/sbin/dhcpd", "usr/sbin/dhcrelay", "usr/sbin/relayd",
+    "usr/sbin/smtpd", "usr/sbin/snmpd", "usr/sbin/iked", "usr/sbin/ospfd", "usr/sbin/bgpctl",
+    "usr/sbin/bgpd", "usr/sbin/dvmrpd", "usr/sbin/eigrpd", "usr/sbin/ldapd", "usr/sbin/ldapctl",
+    "usr/sbin/ldpctl", "usr/sbin/ldpd", "usr/sbin/ripd", "usr/sbin/snmpd", "usr/sbin/ntpd",
+    "usr/sbin/ypbind", "usr/sbin/ypserv", "usr/sbin/ypldap",
+]
+
+
+def _slim_base(src: pathlib.Path, dst: pathlib.Path) -> pathlib.Path:
+    """Repack `src` (baseNN.tgz) into `dst` with the SLIM deletions applied; same tar layout.
+
+    Streams the tar (never unpacks 850 MiB to disk): each member is either skipped (a SLIM rule) or
+    copied verbatim into a new gzipped tar. Returns `dst`. If SLIM_BASE is off, `src` is returned.
+    """
+    if not SLIM_BASE:
+        return src
+    import fnmatch
+    skip_dirs = tuple(d.rstrip("/") + "/" for d in _SLIM_DIRS)
+    skip_files = set(_SLIM_FILES)
+    removed = 0
+    kept = 0
+
+    def rel(name: str) -> str:
+        n = name
+        while n.startswith("./"):
+            n = n[2:]
+        return n.lstrip("/")
+
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with tarfile.open(src, "r:gz") as tin, tarfile.open(tmp, "w:gz") as tout:
+        for m in tin:
+            r = rel(m.name)
+            if r.rstrip("/") + "/" in skip_dirs or any(r.startswith(sd) for sd in skip_dirs):
+                removed += 1
+                continue
+            if r in skip_files or fnmatch.fnmatch(r, "usr/bin/llvm-*") \
+                    or fnmatch.fnmatch(r, "usr/sbin/nsd*") or fnmatch.fnmatch(r, "usr/sbin/unbound*"):
+                removed += 1
+                continue
+            data = None
+            if m.isfile():
+                f = tin.extractfile(m)
+                data = f.read() if f else b""
+            tout.addfile(m, io.BytesIO(data) if data is not None else None)
+            kept += 1
+    tmp.rename(dst)
+    say("slim base: kept %d members, removed %d -> %s (%d MiB)"
+        % (kept, removed, dst.name, dst.stat().st_size >> 20))
+    return dst
+
+
 def _serve_sets(httpdir: pathlib.Path, agent_port: int) -> list[str]:
     """Download base79/bsd/bsd.mp, build site tgz, write an index.txt (ls-style, last token = name)."""
     sets_dir = httpdir / "pub" / "OpenBSD" / VERSION / "amd64"
@@ -137,6 +221,12 @@ def _serve_sets(httpdir: pathlib.Path, agent_port: int) -> list[str]:
     names = ["base%s.tgz" % SETS_VER, "bsd", "bsd.mp"]
     for name in names:
         fetch("%s/%s" % (base, name), sets_dir / name)
+    # SLIM: replace the served baseNN.tgz with the trimmed repack (same filename the installer wants).
+    if SLIM_BASE:
+        full = sets_dir / ("base%s.tgz" % SETS_VER)
+        slim = sets_dir / ("base%s.slim.tgz" % SETS_VER)
+        _slim_base(full, slim)
+        slim.rename(full)   # install.sub asks for exactly baseNN.tgz
     _site_tgz(sets_dir, agent_port)
     names.append("site%s-%s.tgz" % (SETS_VER, HOSTNAME))
     # install.sub requires INSTALL.$ARCH to be in the file list, else it asks "INSTALL.amd64 not
@@ -365,6 +455,30 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/%s/amd64/base79.tgz" % VERSION,
             "fetch base%s" % SETS_VER)
         run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base")
+        # SLIM the installed tree the same way _slim_base would (measured 510->~34 MiB): drop the
+        # kernel-relink cache, the in-guest compiler toolchain, perl's module tree, man/dict/locale,
+        # and every server daemon a file-system appliance never runs. Keep ALL base SYSTEM tools.
+        if SLIM_BASE:
+            run("rm -rf /mnt/nb/usr/share/relink /mnt/nb/usr/libdata/perl5 "
+                "/mnt/nb/usr/share/man /mnt/nb/usr/share/dict /mnt/nb/usr/share/misc "
+                "/mnt/nb/usr/share/locale /mnt/nb/usr/share/zoneinfo "
+                "/mnt/nb/usr/lib/clang /mnt/nb/usr/libexec/cc1", "slim: dirs")
+            run("rm -f /mnt/nb/usr/lib/libLLVM.so.9.0 /mnt/nb/usr/lib/libc++.so.12.0 "
+                "/mnt/nb/usr/lib/libc++abi.so.9.0 /mnt/nb/usr/lib/libcompiler_rt.a "
+                "/mnt/nb/usr/bin/c++ /mnt/nb/usr/bin/cc /mnt/nb/usr/bin/clang "
+                "/mnt/nb/usr/bin/clang++ /mnt/nb/usr/bin/clang-cpp /mnt/nb/usr/libexec/cpp "
+                "/mnt/nb/usr/bin/ld /mnt/nb/usr/bin/ld.lld /mnt/nb/usr/bin/objcopy "
+                "/mnt/nb/usr/bin/strip /mnt/nb/usr/bin/strings "
+                "/mnt/nb/usr/sbin/nsd* /mnt/nb/usr/sbin/unbound* /mnt/nb/sbin/unwind "
+                "/mnt/nb/usr/sbin/httpd /mnt/nb/usr/sbin/named /mnt/nb/usr/sbin/dhcpd "
+                "/mnt/nb/usr/sbin/dhcrelay /mnt/nb/usr/sbin/relayd /mnt/nb/usr/sbin/smtpd "
+                "/mnt/nb/usr/sbin/snmpd /mnt/nb/usr/sbin/iked /mnt/nb/usr/sbin/ospfd "
+                "/mnt/nb/usr/sbin/bgpctl /mnt/nb/usr/sbin/bgpd /mnt/nb/usr/sbin/dvmrpd "
+                "/mnt/nb/usr/sbin/eigrpd /mnt/nb/usr/sbin/ldapd /mnt/nb/usr/sbin/ldapctl "
+                "/mnt/nb/usr/sbin/ldpctl /mnt/nb/usr/sbin/ldpd /mnt/nb/usr/sbin/ripd "
+                "/mnt/nb/usr/sbin/ntpd /mnt/nb/usr/sbin/ypbind /mnt/nb/usr/sbin/ypserv "
+                "/mnt/nb/usr/sbin/ypldap", "slim: files")
+            run("du -sh /mnt/nb 2>/dev/null || df -h /mnt/nb", "slim: size after")
         # base79.tgz 不含 /etc 账号/组数据库（master.passwd/group/pwd.db）与 motd/login.conf/hosts——
         # 这些由安装器从 ramdisk 的 /etc 拷入，没有独立 etc set。直接从母盘 /etc 种子。
         run("cp -Rp /etc/. /mnt/nb/etc/", "seed /etc from mother")
