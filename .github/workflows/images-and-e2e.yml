@@ -283,10 +283,11 @@ jobs:
           reg.pull("easyfsmod-freebsd-kernel", pathlib.Path("img-bsd/freebsd-kern.bin"))
           print("kernel pulled")
           PY
-      - name: freebsd appliance（makefs 造带 agent 的盘）
+      - name: freebsd appliance（rescue-only：kernel + /rescue + 最小 /etc + agent，盘 ~8MiB）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-bsd
+          EASYFSMOD_FREEBSD_RESCUE: "1"
         run: python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
       - name: 推 freebsd 镜像（盘 + 已拉的内核）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
