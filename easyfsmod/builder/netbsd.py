@@ -170,6 +170,88 @@ def configure(root: pathlib.Path, hostname: str, user: str, password: str) -> No
     write(root, "etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n")
 
 
+def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
+    """NetBSD rescue-only appliance: kernel + /rescue (crunchgen static multicall) + minimal /etc + agent.
+
+    NetBSD publishes `rescue.tar.xz` — a crunchgen'd STATIC multicall binary set (~12 MiB) whose
+    applets include newfs, mount, umount, fsck_ffs, disklabel, sh, init, tar, ifconfig. That is
+    NetBSD's busybox. The full base+etc is ~154 MiB stripped; this is ~12 MiB.
+
+    Same shape as FreeBSD's rescue builder: NO rc.subr/rc.d (we replace /etc/rc with a small script),
+    static IP (qemu user-net fixed 10.0.2.15/gw 10.0.2.2) because dhcpcd is not in rescue and needs
+    /etc/passwd users, and the agent dials the reverse channel.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    root = work / "root-rescue"
+    base = "%s/NetBSD-%s/amd64/binary" % (MIRROR, VERSION)
+    rescue_tar = fetch("%s/sets/rescue.tar.xz" % base, work / "rescue.tar.xz")
+
+    if not (root / "rescue").is_dir() or not any((root / "rescue").iterdir()):
+        import shutil
+        if root.exists():
+            shutil.rmtree(root)
+        for d in ("bin", "sbin", "usr/bin", "usr/sbin", "etc", "dev", "tmp", "var/run",
+                  "var/log", "root", "kern", "proc", "usr/local/bin"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        say("unpacking rescue set")
+        r = subprocess.run(["tar", "xJf", str(rescue_tar), "-C", str(root)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit("untar rescue: %s" % r.stderr[-400:])
+
+    # convenience PATH: /bin /sbin entries -> /rescue/rescue (dispatches on argv[0]).
+    rescue_dir = root / "rescue"
+    names = [p.name for p in rescue_dir.iterdir() if p.name not in ("rescue", "init.bak")]
+    for a in names:
+        for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
+            link = root / d / a
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to("/rescue/rescue")
+
+    # minimal /etc — NetBSD init runs /etc/rc; replace it (no rc.subr/rc.d needed).
+    from .freebsd import _write_text
+    _write_text(root / "etc/rc", "#!/bin/sh\n"
+                "exec >/dev/console 2>&1\n"
+                "echo '[efs] netbsd rc start'\n"
+                "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\nexport PATH\n"
+                "mount -t kernfs kernfs /kern 2>/dev/null || true\n"
+                "mkdir -p /var/log /tmp /var/run 2>/dev/null || true\n"
+                "hostname easyfsmod-netbsd\n"
+                "# qemu user-net fixed addressing (dhcpcd not in rescue; needs /etc/passwd users).\n"
+                "ifconfig ld0 2>/dev/null || true\n"
+                "ifconfig vioif0 inet 10.0.2.15 netmask 255.255.255.0 up 2>&1 || true\n"
+                "route add default 10.0.2.2 2>&1 || true\n"
+                "echo '[efs] starting agent'\n"
+                "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
+                ">/var/log/easyvm-agent.log 2>&1 &\n"
+                "sleep 2; echo '[efs] agent log:'; cat /var/log/easyvm-agent.log 2>/dev/null\n"
+                "echo '[efs] rc done'\n", mode=0o755)
+    _write_text(root / "etc/fstab", "/dev/ld0a\t/\tffs\trw\t0 0\nkernfs\t/kern\tkernfs\trw\t0 0\n")
+    _write_text(root / "etc/rc.conf", 'hostname="easyfsmod-netbsd"\n')
+    _write_text(root / "etc/ttys",
+                'console\t"/rescue/rescue" 3wire\tvt100\ton secure\n')
+
+    from .agent_inject import fetch_agent
+    agent = fetch_agent(work, "netbsd")
+    (root / "usr/local/bin/easyvm-agent").write_bytes(agent.read_bytes())
+    (root / "usr/local/bin/easyvm-agent").chmod(0o755)
+
+    from .freebsd import _freebsd_makefs, _check_ufs2_superblock
+    makefs = _freebsd_makefs(work)
+    if makefs is None:
+        raise SystemExit("no FreeBSD toolchain makefs")
+    raw = work / "netbsd.raw"
+    run([makefs, "-t", "ffs", "-s", "256m", "-f", "20000", "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2, rescue-only)")
+    _check_ufs2_superblock(raw)
+    packed = raw.with_name(raw.name + ".zst")
+    run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(raw)], step="zstd")
+    raw.unlink(missing_ok=True)
+    say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     """Build easyfsmod's netbsd appliance disk: sets -> configure -> inject agent -> makefs -> zstd.
 

@@ -86,10 +86,11 @@ jobs:
           reg.pull("easyfsmod-netbsd-kernel", pathlib.Path("img-nbsd/netbsd-MICROVM"))
           print("kernel pulled")
           PY
-      - name: netbsd appliance（sets + makefs + 注入 agent，无 boot）
+      - name: netbsd appliance（rescue-only：kernel + /rescue + 最小 /etc + agent）
         env:
           GITHUB_TOKEN: "${{ github.token }}"
           EASYVM_WORK: ${{ github.workspace }}/img-nbsd
+          EASYFSMOD_NETBSD_RESCUE: "1"
         run: python3 images/build.py --appliance netbsd --work "$PWD/img-nbsd"
       - name: 推 netbsd 盘+内核
         env: { GITHUB_TOKEN: "${{ github.token }}" }

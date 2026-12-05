@@ -52,9 +52,13 @@ def main() -> int:
             packed.rename(dst)
         say("alpine 完成：%s" % dst.name)
     elif a.appliance == "netbsd":
-        say("构建 netbsd appliance（sets + toolchain makefs + 注入 agent）")
-        from easyfsmod.builder import netbsd
-        packed = netbsd.build_appliance(work)
+        from easyfsmod.builder import netbsd as _nb
+        if os.environ.get("EASYFSMOD_NETBSD_RESCUE", "").lower() in ("1", "yes", "true"):
+            say("netbsd rescue-only（kernel + /rescue + 最小 /etc + agent）")
+            packed = _nb.build_rescue_appliance(work)
+        else:
+            say("构建 netbsd appliance（sets + toolchain makefs + 注入 agent）")
+            packed = _nb.build_appliance(work)
         dst = work / "easyfsmod-netbsd.raw.zst"
         if packed.exists() and packed != dst:
             packed.rename(dst)
