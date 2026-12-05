@@ -94,9 +94,19 @@ jobs:
           done
           sort -u /tmp/rm.txt -o /tmp/rm.txt
           echo "== will remove count =="; wc -l < /tmp/rm.txt
-          echo "== uninstalling (best effort, --accept) =="
-          pkg uninstall -q --accept $(tr '\n' ' ' < /tmp/rm.txt) 2>&1 | tail -5 || true
-          pkg uninstall -q --accept $(tr '\n' ' ' < /tmp/rm.txt) 2>&1 | tail -5 || true
+          echo "== uninstalling in batches (best effort) =="
+          # pkg uninstall takes FMRI list; feed 'y' for any confirm. Batch to avoid a huge argv and to
+          # let independent packages go even if one batch hits a dependency. Re-run leftover once.
+          split -l 40 /tmp/rm.txt /tmp/rmpart. 2>/dev/null || true
+          for f in /tmp/rmpart.*; do
+            [ -s "$f" ] || continue
+            echo "--- batch $f ($(wc -l < $f)) ---"
+            yes | pkg uninstall -q $(tr '\n' ' ' < "$f") 2>&1 | tail -4 || true
+          done
+          echo "== retry leftovers =="
+          pkg list 2>/dev/null | awk 'NR>1{print $1}' > /tmp/after1.txt
+          grep -Fxf /tmp/after1.txt /tmp/rm.txt > /tmp/left.txt || true
+          [ -s /tmp/left.txt ] && yes | pkg uninstall -q $(tr '\n' ' ' < /tmp/left.txt) 2>&1 | tail -4 || true
           echo "== after df =="; df -h /
           echo "== after pkg count =="; pkg list 2>/dev/null | grep -vc '^NAME$'
           echo "== verify: agent SMF =="; svcs site/easyvm-agent 2>&1 || true
