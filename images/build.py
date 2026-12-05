@@ -61,8 +61,12 @@ def main() -> int:
         say("netbsd 完成：%s" % dst.name)
     else:
         say("构建 freebsd appliance（sets + toolchain makefs + 注入 agent）")
-        # 纯离线：sets → configure → 注入 agent → makefs → 稀疏 128G。不启动 guest、不用 qga。
-        packed = freebsd.build_appliance(work)
+        from easyfsmod.builder import freebsd as _fb
+        if os.environ.get("EASYFSMOD_FREEBSD_RESCUE", "").lower() in ("1", "yes", "true"):
+            say("rescue-only（kernel + /rescue + 最小 /etc + agent）")
+            packed = _fb.build_rescue_appliance(work)
+        else:
+            packed = _fb.build_appliance(work)
         dst = work / "easyfsmod-freebsd.raw.zst"
         if packed.exists() and packed != dst:
             packed.rename(dst)

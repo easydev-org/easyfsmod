@@ -178,6 +178,69 @@ jobs:
           print("pushed kernel")
           PY
 
+  build-freebsd-rescue:
+    needs: [build-freebsd-kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: FreeBSD toolchain（拿 makefs）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
+        run: python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-bsd"
+      - name: 拉 FreeBSD 内核（带 ZFS）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p img-bsd
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          reg.pull("easyfsmod-freebsd-kernel", pathlib.Path("img-bsd/freebsd-kern.bin"))
+          PY
+      - name: freebsd rescue-only appliance（kernel + /rescue + 最小 /etc + agent）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-bsd
+          EASYFSMOD_FREEBSD_RESCUE: "1"
+        run: |
+          set -eu
+          python3 images/build.py --appliance freebsd --work "$PWD/img-bsd"
+          ls -la img-bsd
+      - name: 推 freebsd-rescue 盘（实验）+ 内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio, shutil
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w=pathlib.Path("img-bsd")
+          # publish under a distinct name so the stable freebsd-disk is untouched
+          disk=w/"freebsd-rescue.raw.zst"
+          shutil.copy2(w/"easyfsmod-freebsd.raw.zst", disk)
+          kern=w/"freebsd-kern.bin"
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-freebsd-rescue-disk", disk),
+                                      ("easyfsmod-freebsd-rescue-kernel", kern)]))
+          print("pushed freebsd-rescue")
+          PY
+
   build-freebsd:
     needs: [build-freebsd-kernel]
     runs-on: ubuntu-24.04

@@ -581,6 +581,130 @@ def main() -> int:
     return 0
 
 
+def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
+    """Build a TINY FreeBSD appliance: kernel + /rescue (the official multicall busybox) + a minimal
+    /etc + easyvm-agent. No full base userland.
+
+    = WHY THIS IS THE REAL "busybox" FOR FREEBSD ========================================
+
+    FreeBSD ships `/rescue/rescue` — a cruchgen'd STATIC multicall binary (one file, ~20 MiB) whose
+    applets are hardlinks: `ls /rescue` shows newfs, mount, umount, fsck_ffs, zpool, zfs, sh, init,
+    tar, gzip, ifconfig, dhclient, devfs, sed, sysctl, kldload ... i.e. everything a filesystem-editing
+    appliance needs, in ONE file, with NO shared libraries. That is the FreeBSD equivalent of busybox,
+    and it is OFFICIAL (unlike the abandoned BSDBOX project).
+
+    The full base.txz unpacks to ~700 MiB; even stripped it is ~109 MiB — too big for a 128 MiB disk.
+    This builder copies ONLY /rescue + a minimal /etc + the agent: ~20 MiB tree, ~10 MiB on the wire.
+
+    = WHAT WE DO NOT USE, AND WHY ======================================================
+
+    NOT the stock rc/rc.subr/rc.d: FreeBSD's `/etc/rc` runs hundreds of rc.d scripts that call
+    `awk/grep/cut/tr/sort/basename/dirname/uname` — applets /rescue does NOT carry. So we replace
+    `/etc/rc` with a ~10-line script that uses only rescue applets: mount devfs/proc, DHCP on vtnet0,
+    start the agent. init execs it and returns; the agent is up.
+
+    = THE DISK IS SMALL ON PURPOSE =====================================================
+
+    No growfs to 128 GiB: the tree is ~20 MiB, so `makefs -s 256m` suffices (the appliance's own `/`
+    only needs room for logs + /tmp). The TARGET disk being edited is separate. The published .zst is
+    ~10 MiB.
+    """
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    root = work / "root-rescue"
+
+    # fetch base.txz just to extract /rescue/rescue (the sets are one archive; we take one file).
+    tar = fetch("%s/amd64/amd64/%s/base.txz" % (MIRROR, VERSION), work / "base.txz")
+    if not (root / "rescue/rescue").exists():
+        import shutil
+        if root.exists():
+            shutil.rmtree(root)
+        for d in ("bin", "sbin", "usr/bin", "usr/sbin", "etc", "dev", "proc", "tmp",
+                  "var/run", "var/log", "root", "rescue", "usr/local/bin"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        say("extracting /rescue/rescue from base.txz")
+        r = subprocess.run(["tar", "xJf", str(tar), "-C", str(root), "./rescue/rescue",
+                            "./rescue"], capture_output=True, text=True)
+        if r.returncode != 0:
+            # some tars want the path without ./ ; try the plain member
+            subprocess.run(["tar", "xJf", str(tar), "-C", str(root), "rescue/rescue"],
+                           check=True, capture_output=True, text=True)
+        (root / "rescue/rescue").chmod(0o555)
+
+    rescue = root / "rescue/rescue"
+    if not rescue.exists():
+        raise SystemExit("no rescue/rescue extracted from base.txz")
+
+    # the applet hardlinks: mirror /rescue's own listing so PATH dirs resolve every tool.
+    say("linking rescue applets")
+    applets = subprocess.run(["tar", "tJf", str(tar)], capture_output=True, text=True).stdout
+    names = []
+    for line in applets.splitlines():
+        line = line.strip()
+        if line.startswith("./rescue/") and line.count("/") == 2:
+            a = line.rsplit("/", 1)[-1]
+            if a and a != "rescue":
+                names.append(a)
+    for a in names:
+        p = root / "rescue" / a
+        if not p.exists() and not p.is_symlink():
+            p.symlink_to("rescue")
+    # a convenient PATH: /bin and /sbin entries point at /rescue/rescue (which dispatches on argv[0]).
+    for a in names:
+        for d in ("bin", "sbin", "usr/bin", "usr/sbin"):
+            link = root / d / a
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to("/rescue/rescue")
+
+    # ---- minimal /etc: only what init + our rc read. NO rc.subr/rc.d. ----
+    _write_text(root / "etc/rc", "#!/bin/sh\n"
+                "# MINIMAL boot for the rescue-only appliance. Uses ONLY /rescue applets\n"
+                "# (no awk/grep/cut: FreeBSD's stock rc needs those; rescue does not carry them).\n"
+                "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\nexport PATH\n"
+                "mount -t devfs devfs /dev 2>/dev/null || true\n"
+                "hostname easyfsmod-freebsd\n"
+                "ifconfig vtnet0 up 2>/dev/null || true\n"
+                "dhclient vtnet0 >/dev/null 2>&1 &\n"
+                "# v2 reverse channel: the agent dials 10.0.2.2:47590 (host ReverseAgentServer).\n"
+                "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
+                ">/var/log/easyvm-agent.log 2>&1 &\n", mode=0o755)
+    _write_text(root / "etc/ttys",
+                'ttyu0\t"/rescue/rescue std.115200" 3wire\tvt100\ton secure\n')
+    _write_text(root / "etc/fstab", "/dev/vtbd0\t/\tufs\trw\t1 1\n")
+    _write_text(root / "etc/rc.conf", 'hostname="easyfsmod-freebsd"\n')
+
+    # ---- the agent (static linux? no - freebsd binary) + nothing else ----
+    from .agent_inject import fetch_agent
+    agent = fetch_agent(work, "freebsd")
+    bindst = root / "usr/local/bin/easyvm-agent"
+    bindst.write_bytes(agent.read_bytes())
+    bindst.chmod(0o755)
+
+    # ---- makefs a SMALL disk (no growfs; the tree is ~20 MiB) ----
+    makefs = _freebsd_makefs(work)
+    if makefs is None:
+        raise SystemExit("no FreeBSD toolchain makefs under %s/freebsd-obj/**/legacy/bin/makefs"
+                         % work)
+    raw = work / "freebsd.raw"
+    run([makefs, "-t", "ffs", "-s", "256m", "-f", "20000", "-o", "version=2",
+         str(raw), str(root)], step="makefs (UFS2, rescue-only)")
+    _check_ufs2_superblock(raw)
+    say("compressing %s -> .zst" % raw.name)
+    packed = raw.with_name(raw.name + ".zst")
+    run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(raw)], step="zstd")
+    raw.unlink(missing_ok=True)
+    say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
+def _write_text(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    path.write_text(text)
+    path.chmod(mode)
+
+
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     """构建 easyfsmod 的 freebsd appliance 盘：sets → configure → 注入 agent → makefs → 稀疏 128G。
 
