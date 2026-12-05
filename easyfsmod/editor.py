@@ -155,7 +155,10 @@ class Editor:
 
     def _hotplug_attach(self) -> None:
         """Hot-plug self.target into the live VM and discover its guest device name."""
-        node = "hpx"
+        # a UNIQUE node name per open(): reusing one would collide if a previous blockdev-del did
+        # not finish (QMP "node already exists"). busy count is enough.
+        self._hotplug_seq = getattr(self, "_hotplug_seq", 0) + 1
+        node = "hpx%d" % self._hotplug_seq
         self._hotplug_node = node
         before = set(self._guest_disk_list())
         self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
