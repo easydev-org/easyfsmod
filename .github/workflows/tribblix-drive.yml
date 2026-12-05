@@ -37,7 +37,7 @@ jobs:
           subprocess.run(["qemu-img","create","-f","qcow2",f"{work}/t.qcow2","8G"],capture_output=True)
           ser=f"{work}/ser.sock"; mon=f"{work}/mon.sock"
           cmd=["qemu-system-x86_64","-machine","pc,accel=kvm:tcg","-cpu","qemu64","-smp","2","-m","2048",
-               "-vga","std","-device","usb-kbd",
+               "-vga","std","-usb","-device","usb-kbd",
                "-drive",f"file=/tmp/t/tribblix.iso,media=cdrom,readonly=on,if=none,id=cd",
                "-device","ide-cd,drive=cd,bootindex=0",
                "-drive",f"file={work}/t.qcow2,if=none,format=qcow2,id=hd",
@@ -53,6 +53,8 @@ jobs:
                   try: s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(ser); break
                   except OSError: s=None
               time.sleep(0.5)
+          if s is None:
+              print("NO SERIAL; q.log:"); print(open(f"{work}/q.log").read()[-2000:]); p.kill(); raise SystemExit(0)
           s.settimeout(1.0); buf=[]
           def pump(sec):
               end=time.time()+sec
