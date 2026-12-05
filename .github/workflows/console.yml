@@ -1,8 +1,8 @@
 name: console
 
-# Dedicated ghactrl console workflow (canonical shape, v0.0.3). The action runs the agent in the
-# FOREGROUND, so the step IS the console. Setup steps BEFORE it prepare the qemu appliance toolchain so
-# an operator can run e2e/hotplug tests live. One dispatch -> one runner (chosen by `os`).
+# PURE ghactrl console (canonical template, v0.0.3): checkout + the action ONLY. No setup steps — the
+# operator runs apt/pip/OVMF/etc. live after connecting. The action runs the agent in the FOREGROUND,
+# so this step IS the console. One dispatch -> one runner (chosen by `os`).
 on:
   workflow_dispatch:
     inputs:
@@ -22,22 +22,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: setup (KVM + OVMF + easyfsmod)
-        run: |
-          set -eu
-          [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || echo "no /dev/kvm"
-          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
-          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
-          echo "GITHUB_TOKEN=${{ github.token }}" >> "$GITHUB_ENV"
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
-          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
-          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
-          chmod 644 /tmp/OVMF_CODE.fd /tmp/OVMF_VARS.fd
-          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
-          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
-          python3 -m pip install --quiet -e .
       - uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
