@@ -184,9 +184,15 @@ class _Console:
         except Exception:  # noqa: BLE001
             return ""
 
-    def keys(self, text: str, per_key: float = 0.12) -> None:
+    def keys(self, text: str, per_key: float = 0.10) -> None:
         for ch in text:
-            name = _KEY.get(ch, ch)
+            if "A" <= ch <= "Z":
+                # QEMU sendkey needs shift-<lower> for uppercase; `sendkey P` is invalid and DROPPED
+                name = "shift-" + ch.lower()
+            elif "a" <= ch <= "z" or ch.isdigit():
+                name = ch
+            else:
+                name = _KEY.get(ch, ch)
             self._mon("sendkey %s" % name, per_key)
 
     def screenshot_text_hint(self, name: str) -> str:
@@ -292,15 +298,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             say("fetching setup.sh in guest (simple discrete commands) ...")
             url = "http://10.0.2.2:%d/setup.sh" % http_port
             # short, discrete lines (avoid long sendkey strings that can drop chars)
+            # network is already up in the live image (vioif gets DHCP); fetch with plain wget
+            # (default saves to ./setup.sh) — NO -O, NO uppercase PATH, to dodge sendkey quirks.
             steps = [
-                "export PATH=/usr/bin:/usr/sbin:/sbin:/bin",
-                "ifconfig vioif0 plumb",
-                "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
-                "route add default 10.0.2.2",
-                "ping -c1 10.0.2.2 || true",
                 "cd /tmp",
-                "wget -q %s -O s.sh || curl -fsSL %s -o s.sh || /usr/bin/ftp -o s.sh %s" % (url, url, url),
-                "ls -l /tmp/s.sh",
+                "rm -f setup.sh",
+                "wget %s" % url,
+                "ls -l setup.sh",
             ]
             for line in steps:
                 con.keys(line + "\r"); con.pump(2)
@@ -314,7 +318,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
                 con.dbgshot(work, "04a_fetch_failed")
                 raise SystemExit("tribblix: guest did NOT fetch setup.sh - see shot 04a_fetch_failed")
             say("running setup.sh (install base-only + seed agent) ...")
-            con.keys("sh /tmp/s.sh\r")
+            con.keys("sh setup.sh\r")
             _wait_serial_or_time(con, seconds=1500)
             con.dbgshot(work, "04_installed")
         finally:
