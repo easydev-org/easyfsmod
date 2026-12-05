@@ -183,6 +183,10 @@ class Editor:
                     # run it each round (idempotent) until the disk shows up.
                     self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
                              timeout=60)
+                    if __import__("os").environ.get("EASYFSMOD_DEBUG"):
+                        _c, _o = self.run("ls -1 /dev/rdsk 2>/dev/null | head -40; echo @@; "
+                                          "ls -1 /dev/cfg 2>/dev/null | head -40")
+                        print("easyfsmod[dbg] rdsk/cfg: %s" % _o.replace("\n", " "), flush=True)
                 now = set(self._guest_disk_list())
             except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
                 __import__("time").sleep(1)
@@ -193,6 +197,9 @@ class Editor:
                 new = cand
             else:
                 new = now - before
+            if __import__("os").environ.get("EASYFSMOD_DEBUG"):
+                print("easyfsmod[dbg]: now=%s roots=%s cand=%s" % (sorted(now),
+                      sorted(self._omnis_roots or set()), sorted(new)), flush=True)
             if new:
                 dev = self._dev_path(sorted(new)[0])
                 break
