@@ -135,6 +135,28 @@ def build_alpine_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     # /usr/share/{man,doc,locale} are pure weight; the shared list covers them.
     from ..slim import slim_and_report
     slim_and_report(tree, "alpine")
+    # 5.5) PURGE THE PACKAGE MANAGER. The fs tools were installed AT BUILD TIME; at RUN time the
+    # appliance only runs easyvm-agent + mkfs/mount/fsck, none of which calls apk. Removing apk drops
+    # its HTTPS stack too (libapk -> libssl/libcrypto ~5.6 MiB unpacked, the single biggest weight in
+    # this disk). kmod/ssl_client go because they are the only other users of libcrypto and nothing
+    # here calls modprobe (the microvm kernel has virtio/ext4 built in).
+    #
+    # MEASURED (extracted disk, chroot): after this purge `mke2fs -V` and the xfs/btrfs tools still
+    # run — their own deps (libinih/urcu/blkid/uuid/zstd) are kept. Unpacked tree 27 -> 21 MiB.
+    for rel in ("sbin/apk", "usr/bin/ssl_client", "bin/kmod", "usr/sbin/kmod",
+                "lib/apk", "etc/apk", "usr/share/apk", "var/cache/apk", "var/lib/apk",
+                "usr/lib/libapk.so.3.0.0", "usr/lib/libapk.so.3"):
+        p = tree / rel
+        if p.is_symlink() or p.is_file():
+            p.unlink(missing_ok=True)
+        elif p.is_dir():
+            import shutil
+            shutil.rmtree(p, ignore_errors=True)
+    # the SSL libraries, only after apk/ssl_client are gone (nothing else links them).
+    for pat in ("usr/lib/libcrypto.so*", "usr/lib/libssl.so*"):
+        for p in tree.glob(pat):
+            p.unlink(missing_ok=True)
+    say("purged apk + its HTTPS stack (libssl/libcrypto)")
     # drop the apk index caches explicitly (alpine keeps them under /var/cache/apk and /lib/apk/db).
     for rel in ("var/cache/apk", "etc/apk/cache"):
         p = tree / rel
