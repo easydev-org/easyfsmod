@@ -1,0 +1,96 @@
+name: e2e-hotplug-editor
+
+# 验证 Editor(hotplug=True) API：一个常驻 q35 VM 里，用 open()/mount()/close() 连续编辑多张盘
+# （内部走 USB 热插拔：open() 挂盘并探测 /dev/sdX，close() 拔出，VM 不重启）。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e-hotplug-editor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: qemu + 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 启用 KVM
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+      - name: 准备 debian appliance 盘+内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/debian
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d=pathlib.Path("/tmp/e/debian")
+          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got=pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst"))
+          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
+          target=d/"easyfsmod-debian.raw"
+          with open(got,"rb") as f: magic=f.read(4)
+          if magic==b"\x28\xb5\x2f\xfd":
+            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
+            got.unlink(missing_ok=True)
+          elif got!=target: got.rename(target)
+          print("appliance:", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: Editor(hotplug) 连续编辑 2 张盘
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e/hpe
+          cd /tmp/e/hpe
+          python3 - <<'PY'
+          import os, subprocess
+          from easyfsmod import Editor
+          # one q35 VM for the whole block; each disk is hot-plugged/edited/unplugged in turn.
+          with Editor("/tmp/e/hpe", fs="ext4", hotplug=True,
+                      kernel="/tmp/e/debian/vmlinuz",
+                      appliance_disk="/tmp/e/debian/easyfsmod-debian.raw",
+                      append="console=ttyS0 root=/dev/vda rw") as ed:
+              for i, label in enumerate(["HP-A", "HP-B"]):
+                  d = "/tmp/e/hpe/d%d.qcow2" % i
+                  subprocess.run(["qemu-img","create","-f","qcow2",d,"256M"],check=True)
+                  ed.open(d).mkfs()
+                  ed.mount()
+                  ed.write("/marker.txt", label)
+                  got = ed.read("/marker.txt").decode()
+                  assert got == label, (got, label)
+                  ed.umount()
+                  ed.close("/tmp/e/hpe/out%d.raw" % i, format="raw", size_gib=1)
+                  print("disk %d (%s) hot-edited in the same VM: %r" % (i, label, got))
+          # reopen the produced raw in a fresh (non-hotplug) VM to prove it persisted
+          with Editor("/tmp/e/hpe", fs="ext4", kernel="/tmp/e/debian/vmlinuz",
+                      appliance_disk="/tmp/e/debian/easyfsmod-debian.raw",
+                      append="console=ttyS0 root=/dev/vda rw") as ed:
+              ed.open("/tmp/e/hpe/out1.raw", format="raw").mount()
+              got = ed.read("/marker.txt").decode()
+              ed.umount()
+          assert got == "HP-B", got
+          print("HOTPLUG EDITOR PASSED: 2 disks, one VM; persisted read-back:", got)
+          PY
+      - name: 失败上传 console
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotplug-editor-console
+          path: /tmp/e/hpe/console.log
+          if-no-files-found: ignore

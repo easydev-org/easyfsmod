@@ -43,8 +43,18 @@ class Editor:
                  mount_point: str = MOUNT_POINT, mem_mib: int = 2048,
                  accel: str | None = None, cpu: str | None = None,
                  partition: int | str | None = None,
-                 device: str | None = None):
+                 device: str | None = None,
+                 hotplug: bool = False):
         self.work = pathlib.Path(work)
+        # hotplug: ONE long-lived VM for many disks. Instead of boot-per-disk (microvm ~1s but still a
+        # full stop/start), the VM boots ONCE under q35 + an xHCI controller, and each `open(source)` /
+        # `close(out)` hot-plugs / unplugs the disk over QMP as `usb-storage` (the cross-OS path: every
+        # OS sees it as a USB SCSI disk). open() detects the new /dev/sdX (Linux/OpenBSD: sd, FreeBSD:
+        # da, NetBSD: sd, illumos: scsa2usb disk). See Appliance.hotplug_disk.
+        self.hotplug = hotplug
+        self._hotplug_dev_id: str | None = None
+        self._hotplug_node: str | None = None
+        self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
         # `-alpine` aliases pick the alpine appliance but the FILESYSTEM is still ext4/xfs/btrfs; the
         # alias is about WHICH root disk boots, not which fs to make. Keep the original for image_for,
         # normalize `fs` so every mkfs/mount path sees the base fs name.
@@ -120,13 +130,18 @@ class Editor:
     # ------------------------------------------------------------------ open / start
 
     def open(self, source: pathlib.Path | str, *, format: str = "qcow2") -> "Editor":
-        """Attach the disk to EDIT as /dev/vdb. Booting happens on `with`/`start()`."""
+        """Attach the disk to EDIT. Boot-per-disk (default) or hotplug into a live VM (hotplug=True)."""
         if format not in ("qcow2", "raw", "vmdk", "vdi"):
             raise SystemExit("easyfsmod: unsupported source format %r" % format)
         self.target = pathlib.Path(source)
         self.target_fmt = format
         if not self.target.exists():
             raise SystemExit("easyfsmod: no source disk at %s" % self.target)
+        if self.hotplug:
+            if self.app is None:
+                self.start(target=None)
+            self._hotplug_attach()
+            return self
         # 若已经在 `with Editor(...)` 里（__enter__ 已跑，但那时 target 还没设所以没 boot），
         # 这里补 boot。这样两种写法都能用：
         #   with Editor(...) as ed: ed.open(d).mount()      # open 时 boot
@@ -135,14 +150,87 @@ class Editor:
             self.start()
         return self
 
-    def start(self) -> "Editor":
-        if self.target is None:
+    def _hotplug_attach(self) -> None:
+        """Hot-plug self.target into the live VM and discover its guest device name."""
+        node = "hpx"
+        self._hotplug_node = node
+        n_before = self._count_guest_disks()
+        self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
+        # wait for a NEW disk to appear (count grows)
+        deadline = __import__("time").time() + 60
+        dev = None
+        while __import__("time").time() < deadline:
+            dev = self._new_guest_disk(n_before)
+            if dev:
+                break
+            __import__("time").sleep(0.5)
+        if not dev:
+            raise SystemExit("easyfsmod: hot-plugged disk never appeared in the guest")
+        self._hotplug_device = dev
+        self._device = dev   # subsequent mount/mkfs address it
+
+    def _hotplug_detach(self) -> None:
+        if self.app is None or self._hotplug_dev_id is None:
+            return
+        self.app.unplug_disk(self._hotplug_dev_id, node=self._hotplug_node or "hpx")
+        self._hotplug_dev_id = None
+        self._hotplug_node = None
+        self._hotplug_device = None
+
+    def _guest_disk_list(self) -> list[str]:
+        """Disks the guest currently sees. Names differ per OS; we probe /sys/block (linux) and the
+        BSD/illumos device dirs. Only used in hotplug mode."""
+        probes = [
+            "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'",           # linux
+            "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename",         # freebsd
+            "ls /dev/sd[0-9]* 2>/dev/null | xargs -n1 basename",         # openbsd/netbsd (sd)
+            "ls /dev/rdsk 2>/dev/null | grep -E '^c[0-9]+t[0-9]+d[0-9]+s0$'",  # illumos
+        ]
+        out_names: list[str] = []
+        for p in probes:
+            code, out = self.run(p)
+            if code == 0 and out.strip():
+                out_names = [x.strip() for x in out.split() if x.strip()]
+                break
+        return out_names
+
+    def _count_guest_disks(self) -> int:
+        return len(self._guest_disk_list())
+
+    def _new_guest_disk(self, n_before: int) -> str | None:
+        names = self._guest_disk_list()
+        if len(names) <= n_before:
+            return None
+        # the newly appeared one is the extra; map to a mountable device path
+        name = sorted(names)[-1]
+        if name.startswith("sd") and not name.startswith("/dev"):
+            dev = "/dev/" + name
+        elif name.startswith("da"):
+            dev = "/dev/" + name
+        elif name.startswith("vd"):
+            dev = "/dev/" + name
+        elif name.startswith("c"):   # illumos rdsk cXtYdZs0
+            dev = "/dev/rdsk/" + name
+        else:
+            dev = name
+        return dev
+
+    def start(self, *, target: pathlib.Path | str | None = "auto") -> "Editor":
+        if target == "auto":
+            target = self.target
+        if target is None and not self.hotplug:
             raise SystemExit("easyfsmod: call open(<disk>) before start()")
         import os
         boot_mode, machine = "direct", None
         ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE")
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
-        if self._appliance_name in ("openbsd", "illumos", "omnios"):
+        if self.hotplug:
+            # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Only the direct-boot OSes
+            # (debian/alpine via -kernel) can hotplug this way for now; firmware OSes boot their own
+            # kernel and still work but their USB hotplug support is OS-specific (FreeBSD/illumos umass
+            # work; OpenBSD needs hotplugd; NetBSD umass).
+            machine = "q35,accel=kvm:tcg,vmport=off"
+        elif self._appliance_name in ("openbsd", "illumos", "omnios"):
             # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
             machine = "q35,accel=kvm:tcg,vmport=off"
@@ -161,11 +249,12 @@ class Editor:
         self.app = Appliance(self.work,
                              kernel=self._kernel if boot_mode == "direct" else None,
                              appliance_disk=self._appliance_disk,
-                             target=self.target, target_format=self.target_fmt,
+                             target=target, target_format=self.target_fmt,
                              append=self._append, mem_mib=self._mem,
                              accel=self._accel, cpu=self._cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
-                             macos_assets=self._macos_assets, macos_bootstrap=macos_bootstrap)
+                             macos_assets=self._macos_assets, macos_bootstrap=macos_bootstrap,
+                             hotplug_usb=self.hotplug)
         if self._appliance_name == "macos":
             # MEASURED (easyvm-macos): Recovery takes up to ~25 minutes from power-on to its network
             # being up ("BOOT_BUDGET = 25*60"). Under user-net the agent only answers after the bootstrap
@@ -566,7 +655,13 @@ class Editor:
         try:
             self.umount()
         finally:
-            if self.app is not None:
+            if self.hotplug and self.app is not None:
+                # hotplug: detach just this disk, keep the VM running for the next open().
+                try:
+                    self._hotplug_detach()
+                except Exception:  # noqa: BLE001
+                    pass
+            elif self.app is not None:
                 self.app.stop()
                 self.app = None
         out = pathlib.Path(output)
@@ -611,7 +706,11 @@ class Editor:
 
     def __enter__(self) -> "Editor":
         self._in_context = True
-        if self.target is not None:
+        if self.hotplug:
+            # hotplug mode: boot the appliance ONCE with no target; disks are attached per open().
+            if self.app is None:
+                self.start(target=None)
+        elif self.target is not None:
             self.start()
         return self
 
@@ -623,6 +722,5 @@ class Editor:
                 pass
             self.app.stop()
             self.app = None
-
 
 import os  # noqa: E402  (used by write(); kept low so the module reads top-down)
