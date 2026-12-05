@@ -62,23 +62,63 @@ def say(msg: str) -> None:
     print("tribblix: %s" % msg, flush=True)
 
 
-def fetch(url: str, dest: pathlib.Path) -> pathlib.Path:
-    if dest.exists() and dest.stat().st_size > 0:
-        say("%s already present (%d MiB)" % (dest.name, dest.stat().st_size >> 20))
+def fetch(url: str, dest: pathlib.Path, *, expect_size: int | None = None,
+          expect_sha1: str | None = None) -> pathlib.Path:
+    """Download with integrity: if `expect_size`/`expect_sha1` given, verify and RETRY/resume until it
+    matches. A truncated download (seen in CI) otherwise yields a CORRUPT ISO that drops the boot to
+    the loader prompt instead of the live system."""
+    import hashlib
+    import urllib.request
+
+    def _ok(p: pathlib.Path) -> bool:
+        if not p.exists() or p.stat().st_size == 0:
+            return False
+        if expect_size is not None and p.stat().st_size != expect_size:
+            return False
+        if expect_sha1 is not None:
+            h = hashlib.sha1()
+            with open(p, "rb") as f:
+                for blk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(blk)
+            if h.hexdigest() != expect_sha1:
+                return False
+        return True
+
+    if _ok(dest):
+        say("%s already present & verified (%d MiB)" % (dest.name, dest.stat().st_size >> 20))
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    say("fetch %s" % url)
-    import urllib.request
-    with urllib.request.urlopen(url, timeout=3600) as r, open(part, "wb") as f:
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            f.write(chunk)
-    part.rename(dest)
-    say("%s: %d MiB" % (dest.name, dest.stat().st_size >> 20))
-    return dest
+    for attempt in range(1, 9):
+        have = part.stat().st_size if part.exists() else 0
+        if expect_size is not None and have > expect_size:
+            part.unlink(); have = 0
+        say("fetch %s (attempt %d, have %d MiB)" % (url, attempt, have >> 20))
+        req = urllib.request.Request(url)
+        if have:
+            req.add_header("Range", "bytes=%d-" % have)
+        try:
+            with urllib.request.urlopen(req, timeout=3600) as r:
+                mode = "ab" if have and r.status == 206 else "wb"
+                if mode == "wb":
+                    have = 0
+                with open(part, mode) as f:
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+        except Exception as e:  # noqa: BLE001
+            say("  fetch error: %r" % (e,))
+        if _ok(part):
+            part.rename(dest)
+            say("%s: verified %d MiB" % (dest.name, dest.stat().st_size >> 20))
+            return dest
+        got = part.stat().st_size if part.exists() else 0
+        say("  incomplete (%d MiB%s), retrying" % (got >> 20,
+            "" if expect_size is None else " of %d" % (expect_size >> 20)))
+    raise SystemExit("tribblix: could not fetch a complete %s (last %d bytes)"
+                     % (dest.name, part.stat().st_size if part.exists() else 0))
 
 
 class _Console:
@@ -214,7 +254,14 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu):
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    iso = fetch(ISO_URL, work / ("tribblix-%s-minimal.iso" % VERSION))
+    iso_meta = {
+        "0m41.2": (412702720, "acc69d329d777526513e387d31f4f3ab0c344ce0"),
+    }.get(VERSION)
+    if iso_meta:
+        iso = fetch(ISO_URL, work / ("tribblix-%s-minimal.iso" % VERSION),
+                    expect_size=iso_meta[0], expect_sha1=iso_meta[1])
+    else:
+        iso = fetch(ISO_URL, work / ("tribblix-%s-minimal.iso" % VERSION))
     agent = fetch(AGENT_URL, work / "easyvm-agent")
     target = work / "tribblix.raw"
     if not target.exists():
