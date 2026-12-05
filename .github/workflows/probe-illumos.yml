@@ -1,0 +1,81 @@
+name: probe-illumos
+
+# TEMP: boot the omnios appliance and report what is installed / using space, so we can decide what to
+# slim. Normal action (no console). Prints pkg list, per-dataset usage, and the big files.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: KVM + OVMF
+        run: |
+          set -eu
+          sudo chmod 666 /dev/kvm || true
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 拉 omnios 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/omnios
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/e/omnios")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-omnios-disk", d/"easyfsmod-omnios.raw.zst"))
+          t = d/"easyfsmod-omnios.raw"
+          if open(got,"rb").read(4) == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got != t: got.rename(t)
+          print("ready", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 探查 guest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          cmds = [
+            ("rootfs df", "df -h /"),
+            ("datasets", "zfs list -o name,used,avail,refer 2>/dev/null"),
+            ("pkg count", "pkg list 2>/dev/null | wc -l"),
+            ("pkg list", "pkg list 2>/dev/null | awk '{print $1}'"),
+            ("du / top", "du -sh /* 2>/dev/null | sort -h | tail -25"),
+            ("du /usr top", "du -sh /usr/* 2>/dev/null | sort -h | tail -25"),
+            ("du /usr/share", "du -sh /usr/share/* 2>/dev/null | sort -h | tail -20"),
+            ("big files", "find / -xdev -type f -size +3M 2>/dev/null | xargs -I{} du -h {} 2>/dev/null | sort -h | tail -35"),
+          ]
+          with Editor("/tmp/e", fs="illumos-zfs") as ed:
+              ed.open(target)   # boot the appliance; no mkfs
+              for name, cmd in cmds:
+                  code, out = ed.run(cmd, timeout=600)
+                  print("===== %s (rc=%d) =====" % (name, code), flush=True)
+                  print(out, flush=True)
+          print("PROBE DONE", flush=True)
+          PY
