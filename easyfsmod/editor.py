@@ -91,7 +91,10 @@ class Editor:
             append = append or ""
             # the bootstrap baked into the patched Recovery fetches from 10.0.2.2:<HTTP_PORT>
             self._macos_bootstrap_text = bootstrap_script("http://10.0.2.2:%d" % HTTP_PORT)
-        elif kernel is None or appliance_disk is None or append is None:
+        elif (kernel is None or appliance_disk is None or append is None) and \
+                self._appliance_name not in ("openbsd", "illumos", "omnios"):
+            # firmware/macos appliances have NO kernel (kernel is legitimately None); do not treat that
+            # None as "auto-resolve" — the caller passes appliance_disk explicitly (or it was resolved).
             from .images import image_for, appliance_paths
             spec = image_for(fs_alias)
             raw, kpath = appliance_paths(spec["appliance"], self.work)
