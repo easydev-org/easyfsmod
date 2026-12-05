@@ -433,7 +433,7 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
     newdisk = work / "bootstrap.qcow2"
     subprocess.run(["qemu-img", "create", "-f", "qcow2", str(newdisk), "8G"], check=True)
 
-    with Editor(work, fs="openbsd-ffs") as ed:
+    with Editor(work, fs="openbsd-ffs", appliance_disk=mother_raw) as ed:
         ed.open(newdisk)               # 新盘在 guest 里 = sd1
         rdname = "/dev/rsd1c"          # 无 label 盘没有整盘节点 /dev/rsd1；c 覆盖整盘
 
