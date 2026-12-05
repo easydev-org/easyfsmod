@@ -1,9 +1,12 @@
 name: debug
 
-# INTERACTIVE DEBUG CONSOLE: run manually, pass a `name`, then drive the runner live from outside with
-# `python3 control/lib/control_cli.py --url wss://relay.fenjin.org/ws --token ... --session <name>`.
-# The job just sits in a sleep after the console opens, so an operator can poke around in the runner
-# (which has qemu, the workspace, /dev/kvm, the built appliances) while it is alive.
+# INTERACTIVE DEBUG CONSOLE. Run manually; pass `relay_url` and a `name`, then drive the runner live
+# from your machine with the operator CLI:
+#   python3 control/lib/control_cli.py --url <relay_url> --token <TOKEN> --session <name>
+#
+# NOTHING SECRET IS IN THIS FILE AND NO REPOSITORY SECRET IS USED. The relay URL arrives as a dispatch
+# input (it is not the credential); the operator TOKEN is used only on the operator's machine and NEVER
+# enters this workflow — the runner side of the control action needs only the URL + the dispatched name.
 #
 # This is a DEBUG tool, not a build. Once a fix is proven here, fold the commands into a real workflow
 # (e.g. e2e-*.yml) so it becomes a normal, unattended action.
@@ -14,12 +17,15 @@ on:
       name:
         description: "console name the operator joins (also the control session id)"
         required: true
+      relay_url:
+        description: "relay wss:// URL to open the console on (the operator supplies it; not stored here)"
+        required: true
       max-seconds:
         description: "how long the console stays open"
         required: false
         default: "3600"
       setup:
-        description: "setup to run before the console opens: 'kvm' (just /dev/kvm), 'debian' (pull+unpack debian appliance), 'none'"
+        description: "setup before the console: 'kvm' | 'debian' (pull+unpack debian appliance) | 'none'"
         required: false
         default: "kvm"
 
@@ -70,10 +76,10 @@ jobs:
       - name: open the live control console
         uses: easydev-org/easyactions/control@main
         with:
-          relay-url: ${{ secrets.CONTROL_RELAY_URL }}
+          relay-url: ${{ inputs.relay_url }}
           max-seconds: ${{ inputs.max-seconds }}
       - name: hold the job open for the operator
         run: |
           set -eu
-          echo "console open as '${{ inputs.name }}' (session = the run id-attempt); holding..."
+          echo "console open as '${{ inputs.name }}'; holding..."
           sleep $(( ${{ inputs.max-seconds }} + 60 ))
