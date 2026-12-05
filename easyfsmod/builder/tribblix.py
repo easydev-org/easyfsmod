@@ -242,23 +242,32 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             setup = _setup_script(http_port, AGENT_PORT)
             (httpdir / "setup.sh").write_text(setup)
             (httpdir / "setup.sh").chmod(0o644)
-            say("running setup.sh in guest (install + seed, up to ~25 min) ...")
-            for _ in range(30):
+            say("fetching setup.sh in guest (simple discrete commands) ...")
+            url = "http://10.0.2.2:%d/setup.sh" % http_port
+            # short, discrete lines (avoid long sendkey strings that can drop chars)
+            steps = [
+                "export PATH=/usr/bin:/usr/sbin:/sbin:/bin",
+                "ifconfig vioif0 plumb",
+                "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
+                "route add default 10.0.2.2",
+                "ping -c1 10.0.2.2 || true",
+                "cd /tmp",
+                "wget -q %s -O s.sh || curl -fsSL %s -o s.sh || /usr/bin/ftp -o s.sh %s" % (url, url, url),
+                "ls -l /tmp/s.sh",
+            ]
+            for line in steps:
+                con.keys(line + "\r"); con.pump(2)
+            # confirm the HTTP server saw the fetch
+            for _ in range(40):
                 if (httpdir / ".setup_fetched").exists():
-                    say("setup.sh FETCHED by guest (network+PATH ok)")
+                    say("setup.sh FETCHED by guest")
                     break
                 time.sleep(3)
             else:
                 con.dbgshot(work, "04a_fetch_failed")
-                raise SystemExit("tribblix: guest did NOT fetch setup.sh (PATH/download tool issue) - "
-                                 "see shot 04a_fetch_failed")
-            con.keys(
-                "export PATH=/usr/bin:/usr/sbin:/sbin:/bin; cd /tmp; "
-                "for T in /usr/bin/curl /usr/bin/wget curl wget; do "
-                "  ($T -fsSL http://10.0.2.2:%d/setup.sh -o s.sh 2>/dev/null || $T -q http://10.0.2.2:%d/setup.sh -O s.sh 2>/dev/null) "
-                "  && [ -s s.sh ] && break; done; "
-                "[ -s s.sh ] || /usr/bin/ftp -o s.sh http://10.0.2.2:%d/setup.sh; "
-                "ls -l /tmp/s.sh; sh /tmp/s.sh; echo SETUPDONE\r" % (http_port, http_port, http_port))
+                raise SystemExit("tribblix: guest did NOT fetch setup.sh - see shot 04a_fetch_failed")
+            say("running setup.sh (install base-only + seed agent) ...")
+            con.keys("sh /tmp/s.sh\r")
             _wait_serial_or_time(con, seconds=1500)
             con.dbgshot(work, "04_installed")
         finally:
