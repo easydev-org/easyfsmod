@@ -41,7 +41,7 @@ easyfsmod --fs ext4 --source disk.qcow2 --output out.raw \
 | fs | appliance | 工具 |
 |---|---|---|
 | ext4 / xfs / btrfs | debian | e2fsprogs / xfsprogs / btrfs-progs |
-| ext4 / xfs / btrfs（-alpine）| alpine | 同上，内置；musl + busybox + openrc，盘仅 ~8 MiB |
+| ext4 / xfs / btrfs（-alpine）| alpine | 同上，内置；musl + busybox + openrc，盘仅 ~6 MiB |
 | ufs / ufs2 / zfs | freebsd | newfs / zpool+zfs（base 自带）|
 | ffs / ffs2 | netbsd | newfs（FFSv2，base 自带；先 disklabel 4.2BSD）|
 | illumos-zfs / illumos-ufs | omnios | zpool/zfs、newfs（OmniOS 自带；q35+OVMF 固件启动）|
@@ -142,8 +142,8 @@ NetBSD / OpenBSD / illumos 现在也各有独立 appliance（netbsd / openbsd / 
 
 `easyfsmod-debian/alpine/freebsd/netbsd/omnios/openbsd/macos` 由本仓库 CI 各自构建并发布到 ghcr：
 - debian/freebsd/netbsd：纯离线拼盘（解 LXC/BSD sets + makefs/mke2fs + 注入 easyvm-agent）；
-- alpine：alpine minirootfs(3.25) + chroot apk 装 fs 工具 + openrc 服务 + mke2fs；整盘压缩仅 ~7.9 MiB
-  （debian 同功能的盘 45 MiB，小 ~5.7 倍）。`--fs ext4-alpine` 等变体选它。
+- alpine：alpine minirootfs(3.25) + chroot apk 装 fs 工具 + openrc 服务 + mke2fs；整盘压缩仅 ~5.9 MiB（已剥除 apk 及其 libssl/libcrypto）
+  （debian 同功能的盘 45 MiB，小 ~7.6 倍）。`--fs ext4-alpine` 等变体选它。
 - omnios：官方 cloud vmdk + 一次 cloud-init 注入 agent；
 - openbsd：母盘自举（appliance 自带 OpenBSD 工具对空白盘 fdisk/disklabel/newfs/tar/installboot，"母盘→新盘"闭环）；
 - macos：从 easyvm-macos 拉 patched Recovery + OpenCore/OVMF + darwin agent（一 tag 一文件），Recovery 只 patch 不重发。
@@ -154,7 +154,7 @@ NetBSD / OpenBSD / illumos 现在也各有独立 appliance（netbsd / openbsd / 
 
 ```
 ghcr.io/easydev-org/easyfsmod:debian    # ext4 / xfs / btrfs（也即 :latest）
-ghcr.io/easydev-org/easyfsmod:alpine    # ext4/xfs/btrfs 的 -alpine 变体（appliance 盘仅 ~8 MiB 压缩）
+ghcr.io/easydev-org/easyfsmod:alpine    # ext4/xfs/btrfs 的 -alpine 变体（appliance 盘仅 ~6 MiB 压缩）
 ghcr.io/easydev-org/easyfsmod:freebsd   # ufs / ufs2 / zfs
 ghcr.io/easydev-org/easyfsmod:netbsd    # ffs / ffs2（NetBSD 原生 FFSv2）
 ghcr.io/easydev-org/easyfsmod:omnios    # illumos-zfs / illumos-ufs（OmniOS, q35+OVMF 固件启动）
