@@ -45,6 +45,10 @@ jobs:
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; echo "KVM ok"; else echo "no /dev/kvm"; fi
           echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
           echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          # expose the job token to subsequent steps (and the control agent's shell) so the console can
+          # pull appliances from ghcr while debugging. It is the ephemeral per-job token GitHub gives
+          # every run — not a stored secret — and it dies with the job.
+          echo "GITHUB_TOKEN=${{ github.token }}" >> "$GITHUB_ENV"
       - name: toolchain
         run: |
           set -eu
