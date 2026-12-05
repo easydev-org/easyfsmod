@@ -216,8 +216,9 @@ class Editor:
         would shadow the right one, e.g. illumos `sysctl hw.disknames` returns something)."""
         app = self._appliance_name
         if app == "omnios":
-            cmd = ("ls /dev/rdsk 2>/dev/null | sed -E 's/^(\\(c[0-9]+t[0-9]+d[0-9]+)\\)s[0-9]+$/\\1/' "
-                   "| grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | sort -u | head -40")
+            # illumos `sed` does not reliably support -E; strip the trailing slice with plain BRE.
+            cmd = ("ls /dev/rdsk 2>/dev/null | sed 's/s[0-9]*$//' | sort -u "
+                   "| grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | head -40")
         elif app in ("openbsd", "netbsd"):
             cmd = ("sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' "
                    "| grep -E '^(sd|ld)[0-9]+$'")
