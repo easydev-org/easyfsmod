@@ -1,0 +1,88 @@
+name: tribblix-build
+
+# Build + publish the MINIMAL Tribblix (illumos) appliance via builder/tribblix.py.
+# Drives the live ISO over sendkey, installs base-only into a fresh pool, seeds the agent, reboots,
+# waits for the agent's v2 reverse connection, then publishes easyfsmod-tribblix-disk.
+# Manual trigger. Needs q35 + OVMF; runs on KVM.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "推送到 ghcr（否则只是构建+截图）"
+        required: false
+        type: boolean
+        default: false
+      debug:
+        description: "每个阶段截图（上传 artifact 便于诊断）"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-tribblix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM + 依赖
+        run: |
+          set -eu
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl netpbm
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+          if [ "${{ inputs.debug }}" = "true" ]; then echo "EASYFSMOD_DEBUG=1" >> "$GITHUB_ENV"; fi
+      - name: 构建 Tribblix（活装 base-only + agent）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          EASYVM_WORK="$PWD/img-tribblix" python3 -c "
+          import os, pathlib, sys
+          sys.path.insert(0, '.')
+          from easyfsmod.builder import tribblix
+          tribblix.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
+          "
+      - name: 截图转 jpg
+        if: always()
+        run: |
+          cd img-tribblix 2>/dev/null || exit 0
+          for f in shot_*.ppm; do [ -f "$f" ] && pnmtojpeg "$f" > "${f%.ppm}.jpg" 2>/dev/null || true; done
+          ls -la shot_* 2>/dev/null || true
+      - name: 上传截图 + console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tribblix-build-debug
+          path: |
+            img-tribblix/shot_*.jpg
+            img-tribblix/shot_*.ppm
+            img-tribblix/console.log
+          if-no-files-found: ignore
+      - name: 推盘
+        if: ${{ inputs.publish }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w = pathlib.Path("img-tribblix")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-tribblix-disk", w/"tribblix.raw.zst")]))
+          print("pushed easyfsmod-tribblix-disk")
+          PY
