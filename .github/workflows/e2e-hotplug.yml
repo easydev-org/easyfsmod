@@ -1,7 +1,14 @@
 name: e2e-hotplug
 
-# POC：q35 + xHCI，一个常驻 VM 里通过 QMP 热插拔 usb-storage 盘，连续编辑多张盘（不重启 VM）。
-# 验证"一 VM 一直改盘"：插入盘1 -> agent 认到 /dev/sdX -> mkfs/mount/写 -> 拔出 -> 插入盘2 -> 读回。
+# Formal hotplug e2e (普通 action, no control console): ONE long-lived q35 VM per OS, disks hot-added
+# as usb-storage over QMP and edited in turn — the "one VM, many disks" path. Covers the 5 appliances
+# that can run it:
+#   linux   -> ext4 (debian appliance, -kernel)
+#   freebsd -> ufs2 (rescue disk, q35 kernel with USB stack)
+#   netbsd  -> ffs2 (rescue disk, q35 kernel with USB stack)
+#   openbsd -> openbsd-ffs (firmware boot, GENERIC umass)
+#   illumos -> illumos-zfs (firmware boot, scsa2usb + devfsadm)
+# Each: hot-plug disk A -> mkfs/mount/write/read -> unplug -> disk B -> repeat; all in the same VM.
 
 on:
   workflow_dispatch:
@@ -13,113 +20,103 @@ permissions:
 jobs:
   e2e-hotplug:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { os: linux,   fs: ext4,        disk: debian,  kernel: easyfsmod-debian-kernel,          kb: vmlinuz }
+          - { os: freebsd, fs: ufs2,        disk: freebsd, kernel: easyfsmod-freebsd-rescue-kernel,  kb: kernel }
+          - { os: netbsd,  fs: ffs2,        disk: netbsd,  kernel: easyfsmod-netbsd-kernel,          kb: kernel }
+          - { os: openbsd, fs: openbsd-ffs, disk: openbsd, kernel: "",                               kb: "" }
+          - { os: illumos, fs: illumos-zfs, disk: omnios,  kernel: "",                               kb: "" }
     steps:
       - uses: actions/checkout@v4
-      - name: qemu + 依赖
+      - name: qemu + OVMF + 依赖
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
           python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
           python3 -m pip install --quiet -e .
-      - name: 启用 KVM
+      - name: 启用 KVM + OVMF
         run: |
           set -eu
           if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm 不存在"; exit 1; fi
           sudo chmod 666 /dev/kvm
           echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
           echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
-      - name: 准备 debian appliance 盘+内核
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          chmod 644 /tmp/OVMF_CODE.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 准备 ${{ matrix.os }} appliance（盘 + 内核）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          mkdir -p /tmp/e/debian
+          mkdir -p /tmp/e/${{ matrix.disk }}
           python3 - <<'PY'
           import os, pathlib, subprocess
           from easyvm.oci import Registry
-          d=pathlib.Path("/tmp/e/debian")
-          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          got=pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst"))
-          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          target=d/"easyfsmod-debian.raw"
-          with open(got,"rb") as f: magic=f.read(4)
-          if magic==b"\x28\xb5\x2f\xfd":
-            subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
-            got.unlink(missing_ok=True)
-          elif got!=target: got.rename(target)
+          disk = "${{ matrix.disk }}"; kern = "${{ matrix.kernel }}"; kb = "${{ matrix.kb }}"
+          d = pathlib.Path("/tmp/e")/disk
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          # disk (may be .zst) -> easyfsmod-<disk>.raw
+          got = pathlib.Path(reg.pull("easyfsmod-%s-disk" % disk, d/("easyfsmod-%s.raw.zst" % disk)))
+          t = d/("easyfsmod-%s.raw" % disk)
+          m = open(got,"rb").read(4)
+          if m == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got != t: got.rename(t)
+          if kern:
+              reg.pull(kern, d/kb)
           print("appliance:", sorted(p.name for p in d.iterdir()))
           PY
-      - name: 端到端：一 VM 热插拔连续编辑多盘
+      - name: 端到端 hotplug ${{ matrix.os }}（一 VM 连续挂 2 盘）
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+          OS: ${{ matrix.os }}
+          FS: ${{ matrix.fs }}
+          DISK: ${{ matrix.disk }}
+          KB: ${{ matrix.kb }}
         run: |
           set -eu
-          mkdir -p /tmp/e/hp
+          mkdir -p /tmp/e/hp && cd /tmp/e/hp
           python3 - <<'PY'
-          import os, pathlib, subprocess, time
-          from easyfsmod.launch import Appliance
+          import os, subprocess, pathlib
           from easyfsmod import Editor
-          work = pathlib.Path("/tmp/e/hp")
-          # q35 + xHCI, NO target attached at boot (hotplug mode)
-          app = Appliance(work, kernel="/tmp/e/debian/vmlinuz",
-                          appliance_disk="/tmp/e/debian/easyfsmod-debian.raw",
-                          target=None, append="console=ttyS0 root=/dev/vda rw rootfstype=ext4",
-                          hotplug_usb=True)
-          app.start(agent_timeout=360)
-          try:
-              a = app.agent()
-              print("agent info:", a.info().get("os"), a.info().get("version"))
-              # the debian appliance does not preinstall e2fsprogs (installed on first fs use in Editor);
-              # for this raw POC install it once over user-net before the hotplug loop.
-              code,out=a.exec("command -v mkfs.ext4 >/dev/null 2>&1 || "
-                              "(apt-get update -y >/dev/null 2>&1 && "
-                              "apt-get install -y --no-install-recommends e2fsprogs util-linux)",
-                              timeout=600)
-              assert code==0, out
-              print("mkfs.ext4 ready")
-              ed = Editor.__new__(Editor)   # borrow file helpers by attaching the agent
-              ed.agent = a
-              ed.mount_point = "/mnt"
-              def sd_names():
-                  code,out=a.exec("ls /sys/block 2>/dev/null | grep '^sd' | tr '\\n' ' '")
-                  return [x for x in out.split() if x.startswith("sd")]
-              print("block devices before:", sd_names())
-
-              for i, label in enumerate(["DISK-A", "DISK-B", "DISK-C"]):
-                  img = work / f"target{i}.qcow2"
-                  subprocess.run(["qemu-img","create","-f","qcow2",str(img),"256M"],check=True)
-                  dev_id = app.hotplug_disk(img, fmt="qcow2", node=f"hp{i}")
-                  # wait for the guest to see a new sd* (the last one)
-                  newd = None
-                  for _ in range(80):
-                      sds = sd_names()
-                      if sds:
-                          newd = "/dev/" + sorted(sds)[-1]; break
-                      time.sleep(0.5)
-                  assert newd, "no /dev/sdX appeared after hotplug"
-                  print(f"[{label}] hotplugged -> {newd}")
-                  # make ext4 + mount + write
-                  code,out=a.exec("mkfs.ext4 -F %s && mkdir -p /mnt && mount %s /mnt && "
-                                  "echo %s > /mnt/marker.txt && sync && cat /mnt/marker.txt && umount /mnt"
-                                  % (newd, newd, label))
-                  assert code==0 and label in out, (code,out)
-                  print(f"[{label}] wrote+read OK: {out.strip().splitlines()[-1]}")
-                  app.unplug_disk(dev_id, node=f"hp{i}")
-                  # wait for the sd to disappear
-                  for _ in range(80):
-                      if not sd_names(): break
-                      time.sleep(0.5)
-                  print(f"[{label}] unplugged")
-              print("HOTPLUG POC PASSED: 3 disks hot-plugged into ONE VM")
-          finally:
-              app.stop()
+          from easyfsmod.images import image_for
+          os_ = os.environ["OS"]; fs = os.environ["FS"]; disk = os.environ["DISK"]; kb = os.environ["KB"]
+          work = "/tmp/e/hp"
+          appdisk = "/tmp/e/%s/easyfsmod-%s.raw" % (disk, disk)
+          kernel = ("/tmp/e/%s/%s" % (disk, kb)) if kb else None
+          append = image_for(fs)["append"]
+          def edit(ed, i, label):
+              d = "%s/d%d.qcow2" % (work, i)
+              subprocess.run(["qemu-img","create","-f","qcow2",d,"512M"],check=True)
+              ed.open(d).mkfs()
+              if fs.startswith("illumos"):
+                  code,out = ed.run("zfs create tank/data"); assert code==0,out
+                  code,out = ed.run("echo %s > /tank/data/m.txt; cat /tank/data/m.txt" % label)
+                  assert code==0 and label in out,(code,out)
+              else:
+                  ed.mount(); ed.write("/m.txt", label)
+                  got = ed.read("/m.txt").decode(); assert got==label,(got,label)
+                  ed.umount()
+              ed.close("%s/o%d.raw" % (work, i), format="raw", size_gib=1)
+              print("[%s] disk %d hot-edited: %r" % (os_, i, label))
+          with Editor(work, fs=fs, hotplug=True, kernel=kernel,
+                      appliance_disk=appdisk, append=append) as ed:
+              edit(ed, 0, "HP-A")
+              edit(ed, 1, "HP-B")
+          print("[%s] HOTPLUG PASSED: 2 disks, one VM" % os_)
           PY
       - name: 失败上传 console
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: hotplug-console
+          name: hotplug-${{ matrix.os }}
           path: /tmp/e/hp/console.log
           if-no-files-found: ignore
