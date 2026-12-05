@@ -630,6 +630,12 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
             subprocess.run(["tar", "xJf", str(tar), "-C", str(root), "rescue/rescue"],
                            check=True, capture_output=True, text=True)
         (root / "rescue/rescue").chmod(0o555)
+        # login.conf: `init` looks up the 'daemon' login class; without /etc/login.conf it logs
+        # "login_getclass: unknown class 'daemon'" and can refuse to bring up multi-user. Pull the
+        # stock one (7 KiB) + its cap_mkdb-built db (we have no cap_mkdb applet to rebuild it).
+        subprocess.run(["tar", "xJf", str(tar), "-C", str(root),
+                        "./etc/login.conf", "./etc/login.conf.db"],
+                       capture_output=True, text=True)
 
     rescue = root / "rescue/rescue"
     if not rescue.exists():
@@ -660,6 +666,8 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
     _write_text(root / "etc/rc", "#!/bin/sh\n"
                 "# MINIMAL boot for the rescue-only appliance. Uses ONLY /rescue applets\n"
                 "# (no awk/grep/cut: FreeBSD's stock rc needs those; rescue does not carry them).\n"
+                "exec >/dev/console 2>&1\n"
+                "echo '[efs] rc start'\n"
                 "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\nexport PATH\n"
                 "mount -t devfs devfs /dev 2>/dev/null || true\n"
                 "hostname easyfsmod-freebsd\n"
@@ -667,7 +675,8 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "dhclient vtnet0 >/dev/null 2>&1 &\n"
                 "# v2 reverse channel: the agent dials 10.0.2.2:47590 (host ReverseAgentServer).\n"
                 "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
-                ">/var/log/easyvm-agent.log 2>&1 &\n", mode=0o755)
+                ">/var/log/easyvm-agent.log 2>&1 &\n"
+                "echo '[efs] rc done; agent launched'\n", mode=0o755)
     _write_text(root / "etc/ttys",
                 'ttyu0\t"/rescue/rescue std.115200" 3wire\tvt100\ton secure\n')
     _write_text(root / "etc/fstab", "/dev/vtbd0\t/\tufs\trw\t1 1\n")
