@@ -61,15 +61,20 @@ jobs:
           from easyfsmod import Editor
           target = "/tmp/e/target.qcow2"
           subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          du = "du -sk %s 2>/dev/null | sort -n | awk '{printf \"%%.0f MB\t%%s\\n\", $1/1024, $2}' | tail -%d"
           cmds = [
             ("rootfs df", "df -h /"),
-            ("datasets", "zfs list -o name,used,avail,refer 2>/dev/null"),
-            ("pkg count", "pkg list 2>/dev/null | wc -l"),
-            ("pkg list", "pkg list 2>/dev/null | awk '{print $1}'"),
-            ("du / top", "du -sh /* 2>/dev/null | sort -h | tail -25"),
-            ("du /usr top", "du -sh /usr/* 2>/dev/null | sort -h | tail -25"),
-            ("du /usr/share", "du -sh /usr/share/* 2>/dev/null | sort -h | tail -20"),
-            ("big files", "find / -xdev -type f -size +3M 2>/dev/null | xargs -I{} du -h {} 2>/dev/null | sort -h | tail -35"),
+            ("du / top", du % ("/*", 25)),
+            ("du /usr", du % ("/usr/*", 25)),
+            ("du /usr/share", du % ("/usr/share/*", 20)),
+            ("du /usr/lib", du % ("/usr/lib/*", 25)),
+            ("du /usr/lib/locale", du % ("/usr/lib/locale/*", 15)),
+            ("du /kernel /platform", du % ("/kernel/* /platform/*", 20)),
+            ("du /usr/sbin", du % ("/usr/sbin/*", 15)),
+            ("big dirs /usr/share/man", "du -sk /usr/share/man /usr/share/lib 2>/dev/null"),
+            ("locale pkg count", "pkg list 2>/dev/null | grep -c '^locale/'"),
+            ("driver pkg count", "pkg list 2>/dev/null | grep -c '^driver/'"),
+            ("big files", "find / -xdev -type f -size +2M 2>/dev/null | while read f; do echo \"$(du -k \"$f\" 2>/dev/null | awk '{print int($1/1024)}') MB $f\"; done | sort -n | tail -30"),
           ]
           with Editor("/tmp/e", fs="illumos-zfs") as ed:
               ed.open(target)   # boot the appliance; no mkfs
