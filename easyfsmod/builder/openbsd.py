@@ -454,31 +454,39 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         # 在 guest 内下载 base79（appliance 有 user-net）
         run("ftp -o /tmp/base79.tgz https://cdn.openbsd.org/pub/OpenBSD/%s/amd64/base79.tgz" % VERSION,
             "fetch base%s" % SETS_VER)
-        run("tar -xzf /tmp/base79.tgz -C /mnt/nb", "tar base")
-        # SLIM the installed tree the same way _slim_base would (measured 510->~34 MiB): drop the
-        # kernel-relink cache, the in-guest compiler toolchain, perl's module tree, man/dict/locale,
-        # and every server daemon a file-system appliance never runs. Keep ALL base SYSTEM tools.
+        # Extract to a STAGING dir on the mother's own writable root (/tmp), slim it there, then copy
+        # ONLY the slimmed tree onto the target. Extracting straight onto the target and then rm leaves
+        # the deleted bytes physically on the FFS (delete does not reclaim), so the raw image stayed
+        # ~510 MiB even after the files were "gone". Staging keeps the target minimal.
+        run("rm -rf /tmp/slimtree && mkdir -p /tmp/slimtree", "staging dir")
+        run("tar -xzf /tmp/base79.tgz -C /tmp/slimtree", "tar base (staging)")
+        # SLIM: drop the kernel-relink cache, the in-guest compiler toolchain, perl's module tree,
+        # man/dict/locale, and every server daemon a file-system appliance never runs. Keep ALL base
+        # SYSTEM tools (sh/ksh/tar/ftp/newfs/mount/disklabel/fsck_ffs/ifconfig/route/MAKEDEV/...).
         if SLIM_BASE:
-            run("rm -rf /mnt/nb/usr/share/relink /mnt/nb/usr/libdata/perl5 "
-                "/mnt/nb/usr/share/man /mnt/nb/usr/share/dict /mnt/nb/usr/share/misc "
-                "/mnt/nb/usr/share/locale /mnt/nb/usr/share/zoneinfo "
-                "/mnt/nb/usr/lib/clang /mnt/nb/usr/libexec/cc1", "slim: dirs")
-            run("rm -f /mnt/nb/usr/lib/libLLVM.so.9.0 /mnt/nb/usr/lib/libc++.so.12.0 "
-                "/mnt/nb/usr/lib/libc++abi.so.9.0 /mnt/nb/usr/lib/libcompiler_rt.a "
-                "/mnt/nb/usr/bin/c++ /mnt/nb/usr/bin/cc /mnt/nb/usr/bin/clang "
-                "/mnt/nb/usr/bin/clang++ /mnt/nb/usr/bin/clang-cpp /mnt/nb/usr/libexec/cpp "
-                "/mnt/nb/usr/bin/ld /mnt/nb/usr/bin/ld.lld /mnt/nb/usr/bin/objcopy "
-                "/mnt/nb/usr/bin/strip /mnt/nb/usr/bin/strings "
-                "/mnt/nb/usr/sbin/nsd* /mnt/nb/usr/sbin/unbound* /mnt/nb/sbin/unwind "
-                "/mnt/nb/usr/sbin/httpd /mnt/nb/usr/sbin/named /mnt/nb/usr/sbin/dhcpd "
-                "/mnt/nb/usr/sbin/dhcrelay /mnt/nb/usr/sbin/relayd /mnt/nb/usr/sbin/smtpd "
-                "/mnt/nb/usr/sbin/snmpd /mnt/nb/usr/sbin/iked /mnt/nb/usr/sbin/ospfd "
-                "/mnt/nb/usr/sbin/bgpctl /mnt/nb/usr/sbin/bgpd /mnt/nb/usr/sbin/dvmrpd "
-                "/mnt/nb/usr/sbin/eigrpd /mnt/nb/usr/sbin/ldapd /mnt/nb/usr/sbin/ldapctl "
-                "/mnt/nb/usr/sbin/ldpctl /mnt/nb/usr/sbin/ldpd /mnt/nb/usr/sbin/ripd "
-                "/mnt/nb/usr/sbin/ntpd /mnt/nb/usr/sbin/ypbind /mnt/nb/usr/sbin/ypserv "
-                "/mnt/nb/usr/sbin/ypldap", "slim: files")
-            run("du -sh /mnt/nb 2>/dev/null || df -h /mnt/nb", "slim: size after")
+            run("rm -rf /tmp/slimtree/usr/share/relink /tmp/slimtree/usr/libdata/perl5 "
+                "/tmp/slimtree/usr/share/man /tmp/slimtree/usr/share/dict /tmp/slimtree/usr/share/misc "
+                "/tmp/slimtree/usr/share/locale /tmp/slimtree/usr/share/zoneinfo "
+                "/tmp/slimtree/usr/lib/clang /tmp/slimtree/usr/libexec/cc1", "slim: dirs")
+            run("rm -f /tmp/slimtree/usr/lib/libLLVM.so.9.0 /tmp/slimtree/usr/lib/libc++.so.12.0 "
+                "/tmp/slimtree/usr/lib/libc++abi.so.9.0 /tmp/slimtree/usr/lib/libcompiler_rt.a "
+                "/tmp/slimtree/usr/bin/c++ /tmp/slimtree/usr/bin/cc /tmp/slimtree/usr/bin/clang "
+                "/tmp/slimtree/usr/bin/clang++ /tmp/slimtree/usr/bin/clang-cpp /tmp/slimtree/usr/libexec/cpp "
+                "/tmp/slimtree/usr/bin/ld /tmp/slimtree/usr/bin/ld.lld /tmp/slimtree/usr/bin/objcopy "
+                "/tmp/slimtree/usr/bin/strip /tmp/slimtree/usr/bin/strings "
+                "/tmp/slimtree/usr/sbin/nsd* /tmp/slimtree/usr/sbin/unbound* /tmp/slimtree/sbin/unwind "
+                "/tmp/slimtree/usr/sbin/httpd /tmp/slimtree/usr/sbin/named /tmp/slimtree/usr/sbin/dhcpd "
+                "/tmp/slimtree/usr/sbin/dhcrelay /tmp/slimtree/usr/sbin/relayd /tmp/slimtree/usr/sbin/smtpd "
+                "/tmp/slimtree/usr/sbin/snmpd /tmp/slimtree/usr/sbin/iked /tmp/slimtree/usr/sbin/ospfd "
+                "/tmp/slimtree/usr/sbin/bgpctl /tmp/slimtree/usr/sbin/bgpd /tmp/slimtree/usr/sbin/dvmrpd "
+                "/tmp/slimtree/usr/sbin/eigrpd /tmp/slimtree/usr/sbin/ldapd /tmp/slimtree/usr/sbin/ldapctl "
+                "/tmp/slimtree/usr/sbin/ldpctl /tmp/slimtree/usr/sbin/ldpd /tmp/slimtree/usr/sbin/ripd "
+                "/tmp/slimtree/usr/sbin/ntpd /tmp/slimtree/usr/sbin/ypbind /tmp/slimtree/usr/sbin/ypserv "
+                "/tmp/slimtree/usr/sbin/ypldap", "slim: files")
+            run("du -sh /tmp/slimtree 2>/dev/null || true", "slim: staging size")
+        # Copy the slimmed tree onto the (empty) target — the target only ever receives slimmed files.
+        run("cp -Rp /tmp/slimtree/. /mnt/nb/", "copy slim tree -> target")
+        run("rm -rf /tmp/slimtree", "cleanup staging")
         # base79.tgz 不含 /etc 账号/组数据库（master.passwd/group/pwd.db）与 motd/login.conf/hosts——
         # 这些由安装器从 ramdisk 的 /etc 拷入，没有独立 etc set。直接从母盘 /etc 种子。
         run("cp -Rp /etc/. /mnt/nb/etc/", "seed /etc from mother")
