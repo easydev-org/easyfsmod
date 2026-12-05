@@ -188,7 +188,9 @@ class Editor:
                                           "ls -1 /dev/cfg 2>/dev/null | head -40")
                         print("easyfsmod[dbg] rdsk/cfg: %s" % _o.replace("\n", " "), flush=True)
                 now = set(self._guest_disk_list())
-            except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
+            except Exception as _e:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
+                if __import__("os").environ.get("EASYFSMOD_DEBUG"):
+                    print("easyfsmod[dbg] probe raised: %r" % (_e,), flush=True)
                 __import__("time").sleep(1)
                 continue
             if self._appliance_name == "omnios":
@@ -227,7 +229,26 @@ class Editor:
     def _hotplug_detach(self) -> None:
         if self.app is None or self._hotplug_dev_id is None:
             return
+        # illumos: the target carries a ZFS pool (`tank`). Pulling the disk with the pool still
+        # imported wedges the SCSI/ZFS stack and the agent stops answering — which broke the SECOND
+        # open() (its probe loop raised every round). Export/destroy non-root pools FIRST so the disk
+        # is quiescent before device_del. (`rpool` is the boot pool, never touch it.)
+        if self._appliance_name == "omnios":
+            try:
+                self.run("for p in $(zpool list -H -o name 2>/dev/null | grep -v '^rpool$'); do "
+                         "zpool export -f \"$p\" 2>/dev/null || zpool destroy -f \"$p\" 2>/dev/null || true; "
+                         "done; true", timeout=120)
+            except Exception:  # noqa: BLE001
+                pass
         self.app.unplug_disk(self._hotplug_dev_id, node=self._hotplug_node or "hpx")
+        if self._appliance_name == "omnios":
+            # Clear the now-dangling /dev/rdsk/cXtYdZ node (devfsadm -C removes nodes whose device
+            # is gone); otherwise the SECOND open() would match this stale node before the new disk
+            # is enumerated and mkfs/zpool would hit a dead device.
+            try:
+                self.run("/usr/sbin/devfsadm -C 2>/dev/null || true", timeout=60)
+            except Exception:  # noqa: BLE001
+                pass
         # The guest must ALSO forget THIS disk before the next open(): the guest's view lags the QMP
         # detach (FreeBSD CAM /dev/daN, illumos /dev/rdsk/cXtYdZ after devfsadm). Wait for THIS disk's
         # own name to disappear — NOT "the list is empty" (the boot disk never goes away).
@@ -246,7 +267,11 @@ class Editor:
         deadline = __import__("time").time() + 40
         while base and __import__("time").time() < deadline:
             try:
-                # NOTE: no devfsadm in detach for illumos — it races the re-enumeration; attach runs it.
+                # illumos: /dev nodes do NOT disappear on unplug (that is exactly why attach uses the
+                # root set, not a before/after diff), so waiting for the name to vanish would just
+                # burn 40s. The zpool export above already quiesced the disk; skip the wait.
+                if self._appliance_name == "omnios":
+                    break
                 # compare BARE names on both sides: FreeBSD's list holds `/dev/da0`, not `da0`.
                 if base not in {_bare(x) for x in self._guest_disk_list()}:
                     break
