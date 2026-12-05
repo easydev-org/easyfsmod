@@ -83,8 +83,8 @@ jobs:
               ed.agent = a
               ed.mount_point = "/mnt"
               def sd_names():
-                  code,out=a.exec("ls /dev/sd? 2>/dev/null; ls /sys/block 2>/dev/null | tr '\\n' ' '")
-                  return out
+                  code,out=a.exec("ls /sys/block 2>/dev/null | grep '^sd' | tr '\\n' ' '")
+                  return [x for x in out.split() if x.startswith("sd")]
               print("block devices before:", sd_names())
 
               for i, label in enumerate(["DISK-A", "DISK-B", "DISK-C"]):
@@ -93,11 +93,10 @@ jobs:
                   dev_id = app.hotplug_disk(img, fmt="qcow2", node=f"hp{i}")
                   # wait for the guest to see a new sd* (the last one)
                   newd = None
-                  for _ in range(60):
-                      code,out=a.exec("for d in /dev/sd?; do echo $d; done")
-                      sds = sorted(x for x in out.split() if x.startswith("/dev/sd"))
-                      if len(sds) >= 1:
-                          newd = sds[-1]; break
+                  for _ in range(80):
+                      sds = sd_names()
+                      if sds:
+                          newd = "/dev/" + sorted(sds)[-1]; break
                       time.sleep(0.5)
                   assert newd, "no /dev/sdX appeared after hotplug"
                   print(f"[{label}] hotplugged -> {newd}")
@@ -109,9 +108,8 @@ jobs:
                   print(f"[{label}] wrote+read OK: {out.strip().splitlines()[-1]}")
                   app.unplug_disk(dev_id, node=f"hp{i}")
                   # wait for the sd to disappear
-                  for _ in range(60):
-                      code,out=a.exec("for d in /dev/sd?; do echo $d; done")
-                      if len([x for x in out.split() if x.startswith('/dev/sd')])==0: break
+                  for _ in range(80):
+                      if not sd_names(): break
                       time.sleep(0.5)
                   print(f"[{label}] unplugged")
               print("HOTPLUG POC PASSED: 3 disks hot-plugged into ONE VM")
