@@ -1,0 +1,97 @@
+name: tribblix-probe5
+
+# TEMP: diagnose why the Tribblix kernel produces ZERO output after the loader's "Booting...".
+# Suspect CPU feature triple-fault or firmware. Test combos:
+#   A) -cpu qemu64 (most conservative), OVMF
+#   B) -cpu host, SeaBIOS (no OVMF)  -- older illumos kernels sometimes want legacy BIOS
+#   C) -cpu qemu64, SeaBIOS
+# Capture QEMU's interrupt/reset log (-d int,cpu_reset) to catch a triple fault.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: 依赖 + KVM
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl socat
+          sudo chmod 666 /dev/kvm || true
+      - name: 下载 ISO
+        run: |
+          set -eu
+          mkdir -p /tmp/t && cd /tmp/t
+          curl -sSL --retry 5 --retry-all-errors -C - -o tribblix.iso https://iso.tribblix.org/iso/tribblix-0m41.2-minimal.iso
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd OVMF_VARS.fd
+      - name: 诊断 CPU/firmware 组合
+        run: |
+          set -eu
+          cd /tmp/t
+          python3 - <<'PY'
+          import socket, time, os, subprocess, shutil
+          def boot(tag, machine, cpu, ovmf=True, dbg=False):
+              print("\n############ %s (machine=%s cpu=%s ovmf=%s) ############" % (tag,machine,cpu,ovmf), flush=True)
+              work=f"/tmp/t/{tag}"; os.makedirs(work,exist_ok=True)
+              tgt=f"{work}/t.qcow2"; subprocess.run(["qemu-img","create","-f","qcow2",tgt,"8G"],capture_output=True)
+              sock=f"{work}/ser.sock"
+              cmd=["qemu-system-x86_64","-machine",machine,"-cpu",cpu,"-smp","2","-m","2048"]
+              if ovmf:
+                  shutil.copy("OVMF_VARS.fd",f"{work}/VARS.fd")
+                  cmd+=["-drive","if=pflash,format=raw,readonly=on,file=/tmp/t/OVMF_CODE.fd",
+                        "-drive",f"if=pflash,format=raw,file={work}/VARS.fd"]
+              cmd+=["-drive",f"file=/tmp/t/tribblix.iso,media=cdrom,readonly=on,if=none,id=cd",
+                    "-device","ide-cd,drive=cd,bootindex=0",
+                    "-drive",f"file={tgt},if=none,format=qcow2,id=hd",
+                    "-device","virtio-blk-pci,drive=hd,bootindex=1",
+                    "-netdev","user,id=net0","-device","virtio-net-pci,netdev=net0",
+                    "-serial",f"unix:{sock},server=on,wait=off","-display","none","-no-reboot"]
+              if dbg:
+                  cmd+=["-d","int,cpu_reset","-D",f"{work}/int.log"]
+              p=subprocess.Popen(cmd,stdout=open(f"{work}/qemu.log","wb"),stderr=subprocess.STDOUT)
+              s=None
+              for _ in range(120):
+                  if os.path.exists(sock):
+                      try: s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(sock); break
+                      except OSError: s=None
+                  time.sleep(0.5)
+              if s is None: print("no serial"); p.kill(); return
+              s.settimeout(1.0); buf=[]; end=time.time()+130
+              while time.time()<end:
+                  try:
+                      d=s.recv(4096)
+                      if not d: break
+                      buf.append(d.decode("latin-1","replace"))
+                  except Exception: pass
+              out="".join(buf)
+              # show post-booting segment
+              idx=out.rfind("Booting")
+              seg=out[idx:idx+1500] if idx>=0 else out[-1500:]
+              print("---- after Booting ----"); print(seg.replace("\r",""))
+              print("---- markers ----")
+              for k in ["login:","SunOS Release","panic","cpu0:","ERROR","rootfs","NOTICE:","Cannot","debugger"]:
+                  if k in out: print("  HIT:",k)
+              try: p.send_signal(15); time.sleep(0.5); p.kill()
+              except Exception: pass
+              # triple-fault evidence
+              if dbg and os.path.exists(f"{work}/int.log"):
+                  il=open(f"{work}/int.log",errors="replace").read()
+                  print("---- int.log triple-fault check ----")
+                  print("triple fault" if "Triple fault" in il or "check_exception" in il else "no triple fault marker")
+                  print(il[-800:])
+          boot("A_qemu64_ovmf","q35,accel=kvm:tcg,vmport=off","qemu64",ovmf=True,dbg=True)
+          boot("B_host_bios","pc,accel=kvm:tcg","host",ovmf=False,dbg=True)
+          boot("C_qemu64_bios","pc,accel=kvm:tcg","qemu64",ovmf=False,dbg=True)
+          PY
+      - name: qemu 日志汇总
+        if: always()
+        run: |
+          for d in /tmp/t/A_qemu64_ovmf /tmp/t/B_host_bios /tmp/t/C_qemu64_bios; do
+            echo "== $d =="; grep -aiE "kvm|tcg|error|failed" "$d/qemu.log" 2>/dev/null | head -3
+          done
