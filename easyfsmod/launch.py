@@ -504,7 +504,6 @@ class Appliance:
         self.qmp("device_add", **{"driver": "usb-storage", "bus": "xhci.0",
                                   "drive": node, "id": dev_id})
         return dev_id
-
     def unplug_disk(self, dev_id: str, *, node: str = "hp0", timeout: float = 30) -> None:
         """Detach a hotplugged usb-storage disk and release its backend.
 
