@@ -439,16 +439,36 @@ cd /root
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
 
-mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/etc/rc3.d
+mkdir -p /a/opt/easyfsmod/bin /a/var/log
 for T in /usr/bin/curl /usr/bin/wget curl wget; do ($T -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null || $T -q http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null) && [ -s /a/opt/easyfsmod/bin/easyvm-agent ] && break; done
 [ -s /a/opt/easyfsmod/bin/easyvm-agent ] || /usr/bin/ftp -o /a/opt/easyfsmod/bin/easyvm-agent http://10.0.2.2:%(hp)d/easyvm-agent
 chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
-cat > /a/etc/rc.local <<'RC'
-#!/sbin/sh
-/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d >/var/log/easyvm-agent.log 2>&1 &
-RC
-chmod 755 /a/etc/rc.local
-ln -sf /etc/rc.local /a/etc/rc3.d/S99easyvmagent 2>/dev/null
+
+# Agent as an SMF service (Tribblix is SMF, not rc3.d). Write the manifest into the new root and
+# import it with svccfg -R (alternate root), then enable.
+# Drop the SMF manifest into the new root's site manifest dir; SMF auto-imports it on boot and the
+# enabled="true" default instance starts it. (svccfg has no -R alternate-root option.)
+mkdir -p /a/lib/svc/manifest/site
+cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<service_bundle type="manifest" name="easyvm-agent">
+  <service name="site/easyvm-agent" type="service" version="1">
+    <create_default_instance enabled="true"/>
+    <single_instance/>
+    <dependency name="network" grouping="require_all" restart_on="error" type="service">
+      <service_fmri value="svc:/milestone/network:default"/>
+    </dependency>
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d" timeout_seconds="60">
+      <method_context><method_credential user="root"/></method_context>
+    </exec_method>
+    <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
+    <property_group name="restarter" type="framework">
+      <propval name="duration" type="astring" value="contract"/>
+    </property_group>
+  </service>
+</service_bundle>
+XML
 sync
 echo SEEDED
 """ % {"hp": http_port, "ap": agent_port}
