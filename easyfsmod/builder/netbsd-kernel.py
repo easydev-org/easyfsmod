@@ -86,17 +86,16 @@ def main() -> int:
         raise SystemExit("no build.sh in %s" % srcdir)
     for rel, why in (("share/mk/bsd.own.mk", "sharesrc.tgz"),
                      ("common/lib/libprop", "syssrc.tgz"),
-                     ("external/gpl3/binutils", "gnusrc.tgz"),
-                     ("sys/arch/amd64/conf/" + KERNEL_CONF, "syssrc.tgz (kernel config)")):
+                     ("external/gpl3/binutils", "gnusrc.tgz")):
         if not (srcdir / rel).exists():
             raise SystemExit("%s is missing - %s did not unpack" % (rel, why))
 
-    # place OUR kernel config (MICROVM.common + q35/USB device set) into the source tree
+    # place OUR kernel config (MICROVM.common content + q35/USB device set) into the source tree,
+    # BEFORE any existence check on it.
     conf = srcdir / "sys" / "arch" / "amd64" / "conf" / KERNEL_CONF
-    if not conf.exists():
-        import shutil as _sh
-        _sh.copy2(KERNEL_CONF_SOURCE, conf)
-        say("kernel config: %s from this repository" % KERNEL_CONF_SOURCE.name)
+    import shutil as _sh
+    _sh.copy2(KERNEL_CONF_SOURCE, conf)
+    say("kernel config: %s from this repository" % KERNEL_CONF_SOURCE.name)
 
     obj = work / "netbsd-obj"
     # --- 2. cross-tools on this host -----------------------------------------------------
