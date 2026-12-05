@@ -243,7 +243,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             (httpdir / "setup.sh").write_text(setup)
             (httpdir / "setup.sh").chmod(0o644)
             say("running setup.sh in guest (install + seed, up to ~25 min) ...")
-            con.keys("curl -fsSL http://10.0.2.2:%d/setup.sh -o /tmp/s.sh; sh /tmp/s.sh; echo SETUPDONE\r" % http_port)
+            con.keys(
+                "export PATH=/usr/bin:/usr/sbin:/sbin:/bin; cd /tmp; "
+                "for T in /usr/bin/curl /usr/bin/wget curl wget; do "
+                "  ($T -fsSL http://10.0.2.2:%d/setup.sh -o s.sh 2>/dev/null || $T -q http://10.0.2.2:%d/setup.sh -O s.sh 2>/dev/null) "
+                "  && [ -s s.sh ] && break; done; "
+                "[ -s s.sh ] || /usr/bin/ftp -o s.sh http://10.0.2.2:%d/setup.sh; "
+                "ls -l /tmp/s.sh; sh /tmp/s.sh; echo SETUPDONE\r" % (http_port, http_port, http_port))
             _wait_serial_or_time(con, seconds=1500)
             con.dbgshot(work, "04_installed")
         finally:
@@ -328,7 +334,8 @@ echo "INSTALL_RC=$?"
 tail -6 /tmp/setup.log
 
 mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/etc/rc3.d
-curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent
+for T in /usr/bin/curl /usr/bin/wget curl wget; do ($T -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null || $T -q http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null) && [ -s /a/opt/easyfsmod/bin/easyvm-agent ] && break; done
+[ -s /a/opt/easyfsmod/bin/easyvm-agent ] || /usr/bin/ftp -o /a/opt/easyfsmod/bin/easyvm-agent http://10.0.2.2:%(hp)d/easyvm-agent
 chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
 cat > /a/etc/rc.local <<'RC'
 #!/sbin/sh
