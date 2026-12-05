@@ -1,27 +1,28 @@
 name: console
 
-# ghactrl live console (普通 action): dispatch via `ghactrl-cli dispatch --target easyfsmod`, then
-# drive it with `ghactrl-cli operator --job <jobname> --exec "..."`. The job sets up the appliance
-# toolchain and then holds open for the operator. NOT a build.
+# Dedicated ghactrl console workflow (canonical shape, v0.0.3). The action runs the agent in the
+# FOREGROUND, so the step IS the console. Setup steps BEFORE it prepare the qemu appliance toolchain so
+# an operator can run e2e/hotplug tests live. One dispatch -> one runner (chosen by `os`).
 on:
   workflow_dispatch:
     inputs:
+      os: { description: "runner label", required: false, type: string, default: ubuntu-latest }
       jobname: { required: true, type: string }
-      secret:  { required: true, type: string }
-      server:  { required: true, type: string }
+      secret: { required: true, type: string }
+      server: { required: true, type: string }
       proxy-target: { required: false, type: string }
 
 permissions:
-  contents: read
-  packages: read
+  contents: write
 
 jobs:
   console:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ inputs.os }}
+    name: ${{ inputs.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: KVM + OVMF
+      - name: setup (KVM + OVMF + easyfsmod)
         run: |
           set -eu
           [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || echo "no /dev/kvm"
@@ -39,6 +40,6 @@ jobs:
           python3 -m pip install --quiet -e .
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.1
+          release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
-      - run: sleep 7000
+          max-seconds: "3300"
