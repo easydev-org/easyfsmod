@@ -243,6 +243,15 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             (httpdir / "setup.sh").write_text(setup)
             (httpdir / "setup.sh").chmod(0o644)
             say("running setup.sh in guest (install + seed, up to ~25 min) ...")
+            for _ in range(30):
+                if (httpdir / ".setup_fetched").exists():
+                    say("setup.sh FETCHED by guest (network+PATH ok)")
+                    break
+                time.sleep(3)
+            else:
+                con.dbgshot(work, "04a_fetch_failed")
+                raise SystemExit("tribblix: guest did NOT fetch setup.sh (PATH/download tool issue) - "
+                                 "see shot 04a_fetch_failed")
             con.keys(
                 "export PATH=/usr/bin:/usr/sbin:/sbin:/bin; cd /tmp; "
                 "for T in /usr/bin/curl /usr/bin/wget curl wget; do "
@@ -359,6 +368,16 @@ def _serve_http(root: pathlib.Path, port: int) -> None:
 
         def log_message(self, *a):
             pass
+
+        def do_GET(self):
+            try:
+                if "setup.sh" in self.path:
+                    (root / ".setup_fetched").write_text("1")
+                if "easyvm-agent" in self.path:
+                    (root / ".agent_fetched").write_text("1")
+            except Exception:  # noqa: BLE001
+                pass
+            return super().do_GET()
 
     httpd = socketserver.TCPServer(("0.0.0.0", port), H)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
