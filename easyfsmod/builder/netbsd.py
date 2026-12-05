@@ -248,9 +248,12 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
     # init opens /dev/console (and friends) BEFORE /etc/rc runs, so these must exist as device nodes in
     # the tree (makefs preserves them). NetBSD majors: 0=console/null (cty), 1=mem (null 1,3 etc).
     import os as _os
+    # CORRECT NetBSD amd64 majors (sys/arch/amd64/conf/majors.amd64):
+    #   cons char 0, mem char 2 (null=2, zero=12), rnd char 46, log char 7, ctty char 1.
+    # (previous values were bogus -> `open /dev/null: device not configured` killed the agent.)
     devs = {
-        "console": (0, 0), "null": (1, 3), "zero": (1, 5), "random": (1, 8),
-        "tty": (0, 1), "klog": (1, 6), "kern": (1, 4),
+        "console": (0, 0), "null": (2, 2), "zero": (2, 12), "random": (46, 0),
+        "urandom": (46, 1), "klog": (7, 0), "tty": (1, 0),
     }
     for name, (maj, minr) in devs.items():
         p = root / "dev" / name
