@@ -212,22 +212,23 @@ class Editor:
         self._hotplug_device = None
 
     def _guest_disk_list(self) -> list[str]:
-        """Disks the guest currently sees. Names differ per OS; we probe each OS's authoritative source."""
-        probes = [
-            # linux
-            "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'",
-            # freebsd: camcontrol / devfs da*
-            "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename",
-            # openbsd/netbsd: sysctl hw.disknames is authoritative (sd0:...,cd0:,sd1: -> sd0,sd1)
-            "sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' | grep -E '^sd[0-9]+$'",
-            # illumos: whole-disk names cXtYdZ (strip the sN slice). head bounds the output.
-            "ls /dev/rdsk 2>/dev/null | sed -E 's/^(\\(c[0-9]+t[0-9]+d[0-9]+)\\)s[0-9]+$/\\1/' | grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | sort -u | head -40",
-        ]
-        for p in probes:
-            code, out = self.run(p)
-            if code == 0 and out.strip():
-                return [x.strip() for x in out.split() if x.strip()]
-        return []
+        """Disks the guest currently sees. Pick the probe BY OS (a wrong-but-rc0 probe on another OS
+        would shadow the right one, e.g. illumos `sysctl hw.disknames` returns something)."""
+        app = self._appliance_name
+        if app == "omnios":
+            cmd = ("ls /dev/rdsk 2>/dev/null | sed -E 's/^(\\(c[0-9]+t[0-9]+d[0-9]+)\\)s[0-9]+$/\\1/' "
+                   "| grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | sort -u | head -40")
+        elif app in ("openbsd", "netbsd"):
+            cmd = ("sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' "
+                   "| grep -E '^(sd|ld)[0-9]+$'")
+        elif app == "freebsd":
+            cmd = "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename 2>/dev/null"
+        else:  # linux / alpine
+            cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
+        code, out = self.run(cmd)
+        if code != 0:
+            return []
+        return [x.strip() for x in out.split() if x.strip()]
 
     def _count_guest_disks(self) -> int:
         return len(self._guest_disk_list())
