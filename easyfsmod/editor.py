@@ -166,10 +166,15 @@ class Editor:
                      timeout=120)
         # wait for a NEW disk name that was not present before (NOT "sorted last": the appliance's own
         # /dev/vda sorts after /dev/sda and would be picked by mistake).
-        deadline = __import__("time").time() + 60
+        deadline = __import__("time").time() + 90
         dev = None
         while __import__("time").time() < deadline:
             try:
+                if self._appliance_name == "omnios":
+                    # illumos needs devfsadm to materialise /dev nodes for a newly enumerated USB disk;
+                    # run it each round (idempotent) until the disk shows up.
+                    self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
+                             timeout=60)
                 now = set(self._guest_disk_list())
             except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
                 __import__("time").sleep(1)
@@ -178,7 +183,7 @@ class Editor:
             if new:
                 dev = self._dev_path(sorted(new)[0])
                 break
-            __import__("time").sleep(0.5)
+            __import__("time").sleep(1.0)
         if not dev:
             raise SystemExit("easyfsmod: hot-plugged disk never appeared in the guest")
         # OpenBSD does not auto-create device nodes for a new disk; MAKEDEV the disk and its 'a'
