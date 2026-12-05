@@ -1,20 +1,30 @@
 name: console
-
-# PURE ghactrl console (canonical template, v0.0.3): checkout + the action ONLY. No setup steps — the
-# operator runs apt/pip/OVMF/etc. live after connecting. The action runs the agent in the FOREGROUND,
-# so this step IS the console. One dispatch -> one runner (chosen by `os`).
 on:
   workflow_dispatch:
     inputs:
-      os: { description: "runner label", required: false, type: string, default: ubuntu-latest }
-      jobname: { required: true, type: string }
-      secret: { required: true, type: string }
-      server: { required: true, type: string }
-      proxy-target: { required: false, type: string }
-
+      os:
+        description: "the runner label (exactly one runner); defaults to ubuntu-latest"
+        required: false
+        type: string
+        default: ubuntu-latest
+      jobname:
+        description: "console name (required)"
+        required: true
+        type: string
+      secret:
+        description: "one-time secret (minted by ghactrl-cli dispatch)"
+        required: true
+        type: string
+      server:
+        description: "wss://<relay>/ws"
+        required: true
+        type: string
+      proxy-target:
+        description: "optional local service to publish, e.g. http://localhost:8080"
+        required: false
+        type: string
 permissions:
   contents: write
-
 jobs:
   console:
     runs-on: ${{ inputs.os }}
@@ -24,6 +34,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.3
+          release: v0.0.8
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "3300"
