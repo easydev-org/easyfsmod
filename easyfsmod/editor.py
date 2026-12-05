@@ -219,13 +219,20 @@ class Editor:
         for suf in ("a", "s0", "p1"):
             if base.endswith(suf) and len(base) > len(suf):
                 base = base[: -len(suf)]
+        def _bare(nm: str) -> str:
+            b = nm.rsplit("/", 1)[-1]
+            for suf in ("a", "s0", "p1"):
+                if b.endswith(suf) and len(b) > len(suf):
+                    b = b[: -len(suf)]
+            return b
         deadline = __import__("time").time() + 40
         while base and __import__("time").time() < deadline:
             try:
                 if self._appliance_name == "omnios":
                     self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
                              timeout=30)
-                if base not in self._guest_disk_list():
+                # compare BARE names on both sides: FreeBSD's list holds `/dev/da0`, not `da0`.
+                if base not in {_bare(x) for x in self._guest_disk_list()}:
                     break
                 if self._appliance_name == "freebsd":
                     self.run("/sbin/camcontrol rescan all 2>/dev/null || true", timeout=15)
