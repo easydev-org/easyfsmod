@@ -1,0 +1,44 @@
+name: console
+
+# ghactrl live console (普通 action): dispatch via `ghactrl-cli dispatch --target easyfsmod`, then
+# drive it with `ghactrl-cli operator --job <jobname> --exec "..."`. The job sets up the appliance
+# toolchain and then holds open for the operator. NOT a build.
+on:
+  workflow_dispatch:
+    inputs:
+      jobname: { required: true, type: string }
+      secret:  { required: true, type: string }
+      server:  { required: true, type: string }
+      proxy-target: { required: false, type: string }
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM + OVMF
+        run: |
+          set -eu
+          [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || echo "no /dev/kvm"
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          echo "GITHUB_TOKEN=${{ github.token }}" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          chmod 644 /tmp/OVMF_CODE.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.1
+          proxy-target: ${{ inputs.proxy-target }}
+      - run: sleep 7000
