@@ -65,7 +65,10 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # BUT newfs REFUSES a bare disk: "partition type is not `4.2BSD'". NetBSD needs a disklabel
         # with a 4.2BSD partition first. `disklabel -rw <whole raw disk> auto` writes the default
         # label (partition 'a' = whole disk, type 4.2BSD); then newfs partition 'a' (rld1a).
-        raw = device.replace("/dev/ld", "/dev/rld")   # /dev/ld1 -> /dev/rld1 (raw, whole disk)
+        # the raw (character) whole-disk node is the block node with an `r` prefix: /dev/ld1 ->
+        # /dev/rld1, /dev/sd0 (USB) -> /dev/rsd0. (was ld-only, broke the hot-plugged USB sd disk).
+        base = device.rsplit("/", 1)[-1]
+        raw = "/dev/r" + base.lstrip("r")
         return ("disklabel -rw %s auto 2>/dev/null || true; "
                 "newfs%s %sa%s" % (raw, lab, raw, x))
     if fs == "zfs":

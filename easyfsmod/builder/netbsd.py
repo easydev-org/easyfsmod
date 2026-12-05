@@ -217,16 +217,9 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "exec >/dev/console 2>&1\n"
                 "echo '[efs] netbsd rc start'\n"
                 "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\nexport PATH\n"
-                "# NetBSD boots root READ-ONLY and /dev has no device nodes; rescue has mknod(8) but no\n"
-                "# MAKEDEV. Build the nodes we need by hand (majors from sys/arch/amd64/conf/majors.amd64:\n"
-                "# ld block=19, wd block=0; NetBSD minor = unit*8 + part; ld0a=19,0; console/mem majors).\n"
-                "# /dev sits on the read-only root, so mknod is impossible until it is writable. Mount a\n"
-                "# tmpfs OVER /dev first (works on a ro root), then mknod the root device and remount rw.\n"
-                "mount -t tmpfs tmpfs /dev 2>/dev/null || true\n"
-                "mkdir -p /dev 2>/dev/null || true\n"
-                "[ -e /dev/console ] || mknod /dev/console c 0 0 2>/dev/null || true\n"
-                "[ -e /dev/null ] || mknod /dev/null c 2 2 2>/dev/null || true\n"
-                "[ -e /dev/ld0a ] || mknod /dev/ld0a b 19 0 2>/dev/null || true\n"
+                "# Device nodes (incl. /dev/ld0a and /dev/sd0*) are BAKED into the image at build time\n"
+                "# (makefs preserves them), so root can be remounted rw directly and hot-plugged USB\n"
+                "# sd disks already have nodes. /dev/console + /dev/null are baked too (init needs them).\n"
                 "mount -u -w /dev/ld0a / 2>&1 || mount -u /dev/ld0a / 2>&1 || true\n"
                 "mount -t kernfs kernfs /kern 2>/dev/null || true\n"
                 "mkdir -p /var/log /tmp /var/run 2>/dev/null || true\n"
@@ -259,6 +252,44 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
         "console": (0, 0), "null": (1, 3), "zero": (1, 5), "random": (1, 8),
         "tty": (0, 1), "klog": (1, 6), "kern": (1, 4),
     }
+    for name, (maj, minr) in devs.items():
+        p = root / "dev" / name
+        if not p.exists():
+            try:
+                _os.mknod(str(p), 0o666 | 0o020000, _os.makedev(maj, minr))
+            except OSError as e:
+                say("WARNING: mknod /dev/%s: %s (build container needs MKNOD)" % (name, e))
+
+    # Bake the DISK device nodes so no runtime mknod is needed (root boots READ-ONLY; the hot-plugged
+    # USB disk has no devfs to auto-create nodes). makefs preserves device nodes.
+    #   ld0(a)  — appliance root (virtio-blk `ld`: block 19, char 69), so `mount -u -w` can remount rw.
+    #   sdNu/rsdNu + 16 partitions — hot-plugged USB disks (`umass` -> `sd`: block 4, char 13).
+    # NetBSD amd64 MAXPARTITIONS=16 => minor = unit*16 + part; whole disk = RAW_PART (3).
+    import stat as _stat
+    LD_BLK, LD_CHR = 19, 69
+    SD_BLK, SD_CHR = 4, 13
+    PARTS = "abcdefghijklmnop"
+
+    def _mknod(name: str, kind: int, major: int, minor: int) -> None:
+        p = root / "dev" / name
+        if p.exists():
+            return
+        try:
+            _os.mknod(str(p), 0o660 | kind, _os.makedev(major, minor))
+        except OSError as e:
+            say("WARNING: mknod /dev/%s: %s" % (name, e))
+
+    _mknod("ld0", _stat.S_IFBLK, LD_BLK, 3)
+    _mknod("rld0", _stat.S_IFCHR, LD_CHR, 3)
+    _mknod("ld0a", _stat.S_IFBLK, LD_BLK, 0)
+    _mknod("rld0a", _stat.S_IFCHR, LD_CHR, 0)
+    for u in range(8):
+        _mknod("sd%d" % u, _stat.S_IFBLK, SD_BLK, u * 16 + 3)
+        _mknod("rsd%d" % u, _stat.S_IFCHR, SD_CHR, u * 16 + 3)
+        for i, c in enumerate(PARTS):
+            _mknod("sd%d%s" % (u, c), _stat.S_IFBLK, SD_BLK, u * 16 + i)
+            _mknod("rsd%d%s" % (u, c), _stat.S_IFCHR, SD_CHR, u * 16 + i)
+
     for name, (maj, minr) in devs.items():
         p = root / "dev" / name
         if not p.exists():
