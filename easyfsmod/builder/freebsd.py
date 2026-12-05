@@ -672,10 +672,14 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "mount -t devfs devfs /dev 2>/dev/null || true\n"
                 "hostname easyfsmod-freebsd\n"
                 "ifconfig vtnet0 up 2>/dev/null || true\n"
-                "dhclient vtnet0 >/dev/null 2>&1 &\n"
+                "echo '[efs] waiting for DHCP on vtnet0'\n"
+                "dhclient -v vtnet0 2>&1 | tail -3\n"
+                "ifconfig vtnet0 2>&1 | tail -3\n"
                 "# v2 reverse channel: the agent dials 10.0.2.2:47590 (host ReverseAgentServer).\n"
+                "echo '[efs] starting agent'\n"
                 "/usr/local/bin/easyvm-agent -connect 10.0.2.2:47590 "
                 ">/var/log/easyvm-agent.log 2>&1 &\n"
+                "sleep 2; echo '[efs] agent log:'; cat /var/log/easyvm-agent.log 2>/dev/null\n"
                 "echo '[efs] rc done; agent launched'\n", mode=0o755)
     _write_text(root / "etc/ttys",
                 'ttyu0\t"/rescue/rescue std.115200" 3wire\tvt100\ton secure\n')
