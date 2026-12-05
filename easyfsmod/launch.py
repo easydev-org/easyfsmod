@@ -487,18 +487,26 @@ class Appliance:
         return dev_id
 
     def unplug_disk(self, dev_id: str, *, node: str = "hp0", timeout: float = 30) -> None:
-        """Detach a hotplugged usb-storage disk and release its backend."""
+        """Detach a hotplugged usb-storage disk and release its backend.
+
+        Waits until the device is gone AND blockdev-del succeeds, so the image file is no longer held
+        by qemu (otherwise a following `qemu-img convert` on that file fails with a write-lock error).
+        """
         self.qmp("device_del", **{"id": dev_id})
-        # wait for the guest to release the device (DEVICE_DELETED) before dropping the backend
         deadline = time.time() + timeout
         while time.time() < deadline:
             if not self._device_present(dev_id):
                 break
             time.sleep(0.3)
-        try:
-            self.qmp("blockdev-del", **{"node-name": node})
-        except Exception:  # noqa: BLE001
-            pass
+        # release the backend; retry because the guest may still hold the SCSI disk for a moment.
+        for _ in range(60):
+            try:
+                self.qmp("blockdev-del", **{"node-name": node})
+                return
+            except Exception:  # noqa: BLE001
+                time.sleep(0.3)
+        # last resort: the caller still owns the file; do not silently return success
+        raise RuntimeError("blockdev-del %s never succeeded (file may still be locked by qemu)" % node)
 
     def _device_present(self, dev_id: str) -> bool:
         try:
