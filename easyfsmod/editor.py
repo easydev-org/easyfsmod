@@ -236,8 +236,15 @@ class Editor:
             cmd = ("ls /dev/rdsk 2>/dev/null | sed 's/s[0-9]*$//' | sort -u "
                    "| grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | head -40")
         elif app in ("openbsd", "netbsd"):
-            cmd = ("sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' "
-                   "| grep -E '^(sd|ld)[0-9]+$'")
+            # rescue-only trees have no grep/xargs and possibly no sed -E; run the RAW sysctl and parse
+            # here (hw.disknames looks like "sd0:hash,cd0:,sd1:").
+            code, out = self.run("sysctl -n hw.disknames 2>/dev/null")
+            names = []
+            for part in out.replace("\n", ",").split(","):
+                nm = part.split(":")[0].strip()
+                if (nm.startswith("sd") or nm.startswith("ld")) and nm[2:].isdigit():
+                    names.append(nm)
+            return names
         elif app == "freebsd":
             # rescue-only FreeBSD has no grep/xargs; plain `ls` lists the USB SCSI disks as /dev/daN.
             cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
