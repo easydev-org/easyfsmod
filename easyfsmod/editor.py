@@ -264,8 +264,11 @@ class Editor:
             # rescue-only trees have no grep/xargs and possibly no sed -E; run the RAW sysctl and parse
             # here (hw.disknames looks like "sd0:hash,cd0:,sd1:").
             code, out = self.run("sysctl -n hw.disknames 2>/dev/null")
+            import re as _re
             names = []
-            for part in out.replace("\n", ",").split(","):
+            # hw.disknames: "sd0:hash,cd0:,sd1:" (OpenBSD) or "ld0,sd0" / "ld0 sd0" (NetBSD). Split on
+            # commas AND whitespace, then strip the ":hash" or ":".
+            for part in _re.split(r"[,\s]+", out):
                 nm = part.split(":")[0].strip()
                 if (nm.startswith("sd") or nm.startswith("ld")) and nm[2:].isdigit():
                     names.append(nm)
