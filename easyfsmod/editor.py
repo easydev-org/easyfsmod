@@ -82,6 +82,7 @@ class Editor:
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         self._macos_assets = None
         self._macos_target_disk = None
+        self._omnis_roots = None
         if self._appliance_name == "macos":
             from .images import macos_asset_paths
             from .macos import bootstrap_script, HTTP_PORT
@@ -161,6 +162,11 @@ class Editor:
         node = "hpx%d" % self._hotplug_seq
         self._hotplug_node = node
         before = set(self._guest_disk_list())
+        # illumos: the boot disks (c1t0d0 etc.) are present from boot; record them ONCE so a later
+        # open() can tell the hot-plugged disk apart even when it REUSES a cXtYdZ name (illumos /dev
+        # nodes do not disappear on unplug, so a before/after diff is empty on the 2nd disk).
+        if self._appliance_name == "omnios" and self._omnis_roots is None:
+            self._omnis_roots = set(before)
         self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
         # illumos enumerates a new USB disk slowly (~10s) and needs devfsadm to create /dev nodes;
         # give it a head start, then devfsadm + probe each round until it appears.
@@ -181,7 +187,12 @@ class Editor:
             except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
                 __import__("time").sleep(1)
                 continue
-            new = now - before
+            if self._appliance_name == "omnios":
+                # the hot-plugged disk is any non-root disk (name may be reused across plugs)
+                cand = now - (self._omnis_roots or set())
+                new = cand
+            else:
+                new = now - before
             if new:
                 dev = self._dev_path(sorted(new)[0])
                 break
