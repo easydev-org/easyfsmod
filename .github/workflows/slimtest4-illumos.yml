@@ -1,0 +1,128 @@
+name: slimtest4-illumos
+
+# TEMP: decisive test — remove packages, then PROPERLY destroy all non-active BEs + snapshots and measure
+# the true floor (df after reclaim). This answers "can illumos be slimmed at all". Normal action.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  slimtest4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: KVM + OVMF
+        run: |
+          set -eu
+          sudo chmod 666 /dev/kvm || true
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 拉 omnios 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/omnios
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/e/omnios")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-omnios-disk", d/"easyfsmod-omnios.raw.zst"))
+          t = d/"easyfsmod-omnios.raw"
+          if open(got,"rb").read(4) == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got != t: got.rename(t)
+          print("ready", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 决定性回收测试
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          script = r'''
+          set -e
+          echo "== [0] baseline =="; df -h / | tail -1; pkg list 2>/dev/null | grep -vc '^NAME$'
+          echo "== [1] disable BE auto-creation, then remove packages =="
+          # tell pkg not to snapshot/clone a new BE per transaction
+          pkg set-property flush-content-cache-on-success True 2>/dev/null || true
+          pkg set-property rebuild-if-required false 2>/dev/null || true
+          # uninstall entire umbrella (no files, unblocks many driver/* deps)
+          yes | pkg uninstall -q entire 2>&1 | tail -3 || true
+          pkg list 2>/dev/null | awk 'NR>1{print $1}' > /tmp/before.txt
+          : > /tmp/rm.txt
+          grep '^locale/' /tmp/before.txt | grep -v '^locale/en' >> /tmp/rm.txt || true
+          grep '^driver/' /tmp/before.txt | grep -Ev 'driver/(misc/virtio|network/vioif|storage/vioblk|network/bpf|crypto/viorand|inotify|storage/blkdev|storage/ahci|usb|usb/ugen|serial/usbser|serial/usbsacm)' >> /tmp/rm.txt || true
+          for p in developer/build/make developer/debug/mdb developer/dtrace developer/linker developer/macro/cpp developer/macro/gnu-m4 developer/object-file \
+                   runtime/perl runtime/python-313 system/library/python solaris/python \
+                   editor/vim text/groff text/doctools text/gnu-gettext text/words text/locale system/man web/wget web/wget2 \
+                   network/telnet network/snoop network/rsync network/ftp network/ipfilter network/dns/bind naming/ldap \
+                   system/management/cloud-init system/management/snmp/net-snmp system/rsyslog system/network/nis \
+                   system/network/routing system/network/udapl system/network/overlay system/file-system/nfs \
+                   system/file-system/smb system/file-system/autofs system/file-system/udfs service/file-system/nfs \
+                   service/file-system/smb service/network/smtp/dma service/network/dns/mdns service/security/kerberos-5 \
+                   service/security/gss service/storage/removable-media service/picl service/hal \
+                   system/library/bhyve system/zones system/library/mozilla-nss system/storage/luxadm \
+                   storage/stmf system/flash/fwflash system/hyperv/tools system/accounting/legacy \
+                   system/watch system/library/g++-runtime system/library/gcc-runtime terminal/resize terminal/screen \
+                   compress/7zip compress/zip compress/unzip; do
+            grep -qxF "$p" /tmp/before.txt && echo "$p" >> /tmp/rm.txt || true
+          done
+          # any remaining package whose name hints at compilers/perl/python/man/docs
+          for pat in '^developer/gcc' '^system/library/gcc' '^system/library/g\+\+' '^runtime/perl' '^runtime/python' '^developer/'; do
+            grep -E "$pat" /tmp/before.txt >> /tmp/rm.txt || true
+          done
+          sort -u /tmp/rm.txt -o /tmp/rm.txt
+          split -l 40 /tmp/rm.txt /tmp/rmpart. 2>/dev/null || true
+          for f in /tmp/rmpart.*; do [ -s "$f" ] || continue; yes | pkg uninstall -q $(tr '\n' ' ' < "$f") 2>&1 | tail -2 || true; done
+          echo "-- pkg count now:"; pkg list 2>/dev/null | grep -vc '^NAME$'
+          echo "-- df after pkg removal (BEs still hold old blocks):"; df -h / | tail -1
+          echo "== [2] list BEs BEFORE reclaim =="; beadm list 2>/dev/null; zfs list -t snapshot -o name,used 2>/dev/null
+          echo "== [3] reclaim: promote active BE, destroy ALL other BEs, destroy leftover snapshots =="
+          ACTIVE=$(beadm list -H 2>/dev/null | awk -F';' '$3 ~ /R/ {print $1; exit}')
+          echo "-- active BE = '$ACTIVE'"
+          # promote so the active dataset is no longer a clone of @kayak (lets us destroy the origin)
+          zfs promote "rpool/ROOT/$ACTIVE" 2>&1 | tail -2 || true
+          # destroy every other BE (frees their clone blocks + snapshots)
+          for be in $(beadm list -H 2>/dev/null | awk -F';' '$3 !~ /R/ {print $1}'); do
+            echo "-- destroy BE $be"; beadm destroy -F "$be" 2>&1 | tail -2 || true
+          done
+          # any snapshots left under rpool/ROOT (e.g. @kayak origin, or auto-snapshots)
+          for s in $(zfs list -H -t snapshot -o name 2>/dev/null | grep '^rpool/ROOT'); do
+            echo "-- destroy snapshot $s"; zfs destroy -r "$s" 2>&1 | tail -1 || true
+          done
+          echo "== [4] after reclaim =="; df -h / | tail -1; zfs list -o name,used,refer 2>/dev/null
+          echo "== [5] verify appliance still works =="
+          svcs site/easyvm-agent 2>&1 | tail -1 || true
+          zpool status 2>&1 | grep -E 'state' | head -1 || true
+          for t in newfs mount umount zpool zfs diskinfo svcs pkg; do command -v $t >/dev/null && echo "ok $t" || echo "MISSING $t"; done
+          echo SLIMTEST3_DONE
+          '''
+          with Editor("/tmp/e", fs="illumos-zfs") as ed:
+              ed.open(target)
+              code, out = ed.run(script, timeout=2700)
+              print(out, flush=True)
+              print("rc=%d" % code, flush=True)
+          print("DONE", flush=True)
+          PY
