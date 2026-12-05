@@ -14,6 +14,12 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      only:
+        description: "只构建某个 appliance（debian/freebsd/netbsd/omnios/alpine/openbsd/macos）；空=全部"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -24,7 +30,7 @@ jobs:
   debian-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'debian') }}
     env:
       APPLIANCE: debian
     steps:
@@ -87,7 +93,7 @@ jobs:
   freebsd-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'freebsd') }}
     env:
       APPLIANCE: freebsd
     steps:
@@ -148,7 +154,7 @@ jobs:
   netbsd-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'netbsd') }}
     env:
       APPLIANCE: netbsd
     steps:
@@ -201,7 +207,7 @@ jobs:
   omnios-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'omnios') }}
     env:
       APPLIANCE: omnios
     steps:
@@ -250,7 +256,7 @@ jobs:
   alpine-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'alpine') }}
     env:
       APPLIANCE: alpine
     steps:
@@ -298,7 +304,7 @@ jobs:
   openbsd-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'openbsd') }}
     env:
       APPLIANCE: openbsd
     steps:
@@ -346,7 +352,7 @@ jobs:
   macos-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'macos') }}
     env:
       APPLIANCE: macos
     steps:
