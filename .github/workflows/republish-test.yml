@@ -62,7 +62,7 @@ jobs:
           from easyfsmod import Editor
           target = "/tmp/e/target.qcow2"
           subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
-          script = r\'\'\'
+          script = r'''
           set -e
           echo "===== STEP 0: baseline =====" 
           df -h / | tail -1; pkg list 2>/dev/null | grep -vc '^NAME$'
@@ -109,7 +109,7 @@ jobs:
           echo "===== STEP 7: df =====" 
           df -h / | tail -1; zfs list -o name,used,refer rpool/ROOT 2>/dev/null
           echo REPUBLISH_DONE
-          \'\'\'
+          '''
           with Editor("/tmp/e", fs="illumos-zfs") as ed:
               ed.open(target)
               code, out = ed.run(script, timeout=3000)
