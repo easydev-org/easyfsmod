@@ -1,0 +1,115 @@
+name: slimtest-illumos
+
+# TEMP: boot the omnios appliance, actually uninstall the "safe to remove" package set, measure the
+# reclaim, and VERIFY the appliance still works (agent/SMF, zpool, network, newfs/mount present).
+# Prints before/after df, and the verification results. Normal action.
+on:
+  workflow_dispatch:
+    inputs:
+      round:
+        description: "round label"
+        required: false
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  slimtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: KVM + OVMF
+        run: |
+          set -eu
+          sudo chmod 666 /dev/kvm || true
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 拉 omnios 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/omnios
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/e/omnios")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-omnios-disk", d/"easyfsmod-omnios.raw.zst"))
+          t = d/"easyfsmod-omnios.raw"
+          if open(got,"rb").read(4) == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got != t: got.rename(t)
+          print("ready", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 实测删包
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          # build the removal list in the guest with awk/grep (illumos has grep/awk/sed)
+          script = r'''
+          set -e
+          echo "== before df =="; df -h /
+          echo "== before pkg count =="; pkg list 2>/dev/null | grep -vc '^NAME$'
+          # removal = all locale/* except en, all driver/* except virtio/essential, plus explicit extras
+          pkg list 2>/dev/null | awk 'NR>1{print $1}' > /tmp/before.txt
+          : > /tmp/rm.txt
+          grep '^locale/' /tmp/before.txt | grep -v '^locale/en$' >> /tmp/rm.txt || true
+          grep '^driver/' /tmp/before.txt | grep -Ev 'driver/(misc/virtio|network/vioif|storage/vioblk|network/bpf|crypto/viorand|inotify|storage/blkdev|storage/ahci|usb|usb/ugen|serial/usbser|serial/usbsacm)' >> /tmp/rm.txt || true
+          for p in developer/build/make developer/debug/mdb developer/dtrace developer/linker developer/macro/cpp developer/macro/gnu-m4 developer/object-file \
+                   editor/vim text/groff text/doctools text/gnu-gettext text/words text/locale system/man web/wget web/wget2 \
+                   network/telnet network/snoop network/rsync network/ftp network/ipfilter network/dns/bind naming/ldap \
+                   system/management/cloud-init system/management/snmp/net-snmp system/rsyslog system/network/nis \
+                   system/network/routing system/network/udapl system/network/overlay system/file-system/nfs \
+                   system/file-system/smb system/file-system/autofs system/file-system/udfs service/file-system/nfs \
+                   service/file-system/smb service/network/smtp/dma service/network/dns/mdns service/security/kerberos-5 \
+                   service/security/gss service/storage/removable-media service/fault-management service/picl service/hal \
+                   system/library/bhyve system/zones system/library/mozilla-nss system/library/libfcoe system/storage/luxadm \
+                   storage/stmf install/beadm system/flash/fwflash system/fru-id system/hyperv/tools system/accounting/legacy \
+                   system/watch system/library/g++-runtime system/library/gcc-runtime terminal/resize terminal/screen \
+                   diagnostic/diskinfo compress/7zip compress/zip compress/unzip; do
+            grep -qxF "$p" /tmp/before.txt && echo "$p" >> /tmp/rm.txt || true
+          done
+          sort -u /tmp/rm.txt -o /tmp/rm.txt
+          echo "== will remove count =="; wc -l < /tmp/rm.txt
+          echo "== uninstalling (best effort, --accept) =="
+          pkg uninstall -q --accept $(tr '\n' ' ' < /tmp/rm.txt) 2>&1 | tail -5 || true
+          pkg uninstall -q --accept $(tr '\n' ' ' < /tmp/rm.txt) 2>&1 | tail -5 || true
+          echo "== after df =="; df -h /
+          echo "== after pkg count =="; pkg list 2>/dev/null | grep -vc '^NAME$'
+          echo "== verify: agent SMF =="; svcs site/easyvm-agent 2>&1 || true
+          echo "== verify: zpool =="; zpool status 2>&1 | head -8 || true
+          echo "== verify: net =="; ifconfig -a 2>&1 | grep -E '^[a-z]|inet ' | head || true
+          echo "== verify: fs tools =="; for t in newfs mount umount zpool zfs diskinfo; do command -v $t >/dev/null && echo "ok $t" || echo "MISSING $t"; done
+          echo "== verify: virtio drivers loaded =="; modinfo 2>/dev/null | grep -iE 'vioblk|vioif|virtio' | head || true
+          echo SLIMTEST_DONE
+          '''
+          with Editor("/tmp/e", fs="illumos-zfs") as ed:
+              ed.open(target)
+              code, out = ed.run(script, timeout=1800)
+              print(out, flush=True)
+              print("rc=%d" % code, flush=True)
+          print("DONE", flush=True)
+          PY
