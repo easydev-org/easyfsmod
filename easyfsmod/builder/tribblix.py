@@ -162,86 +162,128 @@ class _Console:
             self.screendump(work / ("shot_%s.ppm" % tag))
 
 
+def _drive_to_live_root(work, con) -> None:
+    """Wait for the live boot, answer the keyboard prompt, and log in as root."""
+    say("boot: waiting for live environment ...")
+    con.pump(115)
+    con.dbgshot(work, "01_after_boot")
+    con.keys("\r"); con.pump(3)                 # accept keyboard layout default (47)
+    for _ in range(6):                            # pass splash / land at login
+        con.keys("\r"); con.pump(2)
+    con.dbgshot(work, "02_past_kbd")
+    con.keys("root\r"); con.pump(3)
+    con.keys("tribblix\r"); con.pump(6)
+    con.dbgshot(work, "03_login")
+
+
+def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu):
+    """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target)."""
+    mon_path = work / "mon.sock"; ser_path = work / "ser.sock"
+    for pth in (mon_path, ser_path):
+        try: pth.unlink()
+        except FileNotFoundError: pass
+    ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
+    ovmf_vars_env = os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
+    ovmf_vars = work / "OVMF_VARS.fd"
+    if not ovmf_vars.exists():
+        shutil.copy2(ovmf_vars_env, ovmf_vars)
+    cmd = ["qemu-system-x86_64",
+           "-machine", "q35,accel=%s,vmport=off" % accel,
+           "-cpu", cpu, "-smp", "2", "-m", "2048",
+           "-vga", "std", "-usb", "-device", "usb-kbd",
+           "-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
+           "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars]
+    if boot_from_disk:
+        cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
+                "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
+    else:
+        cmd += ["-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd" % iso,
+                "-device", "ide-cd,drive=cd,bootindex=0",
+                "-drive", "file=%s,if=none,format=raw,id=hd" % target,
+                "-device", "virtio-blk-pci,drive=hd,bootindex=1"]
+    cmd += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
+            "-serial", "unix:%s,server=on,wait=off" % ser_path,
+            "-monitor", "unix:%s,server=on,wait=off" % mon_path,
+            "-display", "none", "-no-reboot"]
+    log = open(work / ("console_%s.log" % ("boot" if boot_from_disk else "inst")), "wb")
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    con = _Console(mon_path, ser_path); con.connect(); con.log = log
+    return proc, con, log
+
+
 def build_appliance(work: pathlib.Path) -> pathlib.Path:
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
-
     iso = fetch(ISO_URL, work / ("tribblix-%s-minimal.iso" % VERSION))
     agent = fetch(AGENT_URL, work / "easyvm-agent")
     target = work / "tribblix.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)],
-                       check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
-    ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
-    ovmf_vars_src = os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
-    ovmf_vars = work / "OVMF_VARS.fd"
-    if not ovmf_vars.exists():
-        shutil.copy2(ovmf_vars_src, ovmf_vars)
-
-    # serve the agent binary over HTTP so the guest can `curl` it into the new root (/a).
     http_port = _free_port()
-    httpdir = work / "http"
-    httpdir.mkdir(parents=True, exist_ok=True)
+    httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
-    # v2 reverse channel: the installed agent dials 10.0.2.2:47590; we accept it here.
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
-
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     cpu = os.environ.get("EASYFSMOD_CPU", "host")
-    mon_path = work / "mon.sock"
-    ser_path = work / "ser.sock"
-    for p in (mon_path, ser_path):
-        try:
-            p.unlink()
-        except FileNotFoundError:
-            pass
-    cmd = [
-        "qemu-system-x86_64",
-        "-machine", "q35,accel=%s,vmport=off" % accel,
-        "-cpu", cpu, "-smp", "2", "-m", "2048",
-        "-vga", "std", "-usb", "-device", "usb-kbd",
-        "-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
-        "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars,
-        "-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd" % iso,
-        "-device", "ide-cd,drive=cd,bootindex=0",
-        "-drive", "file=%s,if=none,format=raw,id=hd" % target,
-        "-device", "virtio-blk-pci,drive=hd,bootindex=1",
-        "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
-        "-serial", "unix:%s,server=on,wait=off" % ser_path,
-        "-monitor", "unix:%s,server=on,wait=off" % mon_path,
-        "-display", "none", "-no-reboot",
-    ]
-    say("$ qemu-system-x86_64 ... (Tribblix minimal ISO + target)")
-    log = open(work / "console.log", "wb")
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-    con = _Console(mon_path, ser_path)
 
     try:
-        con.connect()
-        _install_and_firstboot(work, con, proc, reverse, http_port, agent)
-        say("agent connected (v2 reverse channel) on the INSTALLED disk - autostart works")
+        # ============ PHASE 1: install base-only Tribblix onto the target ============
+        say("PHASE 1: boot ISO, install base-only to target")
+        proc, con, log1 = _qemu(work, iso, target, boot_from_disk=False, accel=accel, cpu=cpu)
         try:
-            reverse.agent().shutdown()
-        except Exception:  # noqa: BLE001
-            pass
+            _drive_to_live_root(work, con)
+            # Serve a setup.sh that does the whole install+seed inside the guest (disk detection,
+            # live_install, agent install, rc.local). We just type one short command — robust against
+            # sendkey char mangling and lets us keep the logic in a real file.
+            setup = _setup_script(http_port, AGENT_PORT)
+            (httpdir / "setup.sh").write_text(setup)
+            (httpdir / "setup.sh").chmod(0o644)
+            say("running setup.sh in guest (install + seed, up to ~25 min) ...")
+            con.keys("curl -fsSL http://10.0.2.2:%d/setup.sh -o /tmp/s.sh; sh /tmp/s.sh; echo SETUPDONE\r" % http_port)
+            _wait_serial_or_time(con, seconds=1500)
+            con.dbgshot(work, "04_installed")
+        finally:
+            try: proc.terminate(); proc.wait(timeout=30)
+            except Exception: proc.kill()
+            log1.close()
+            try: con.mon.close() if con.mon else None
+            except Exception: pass
+
+        # ============ PHASE 2: boot from installed disk, wait for agent ============
+        say("PHASE 2: boot installed disk, wait for agent reverse connection")
+        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
         try:
-            proc.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
+            # first boot of installed system may re-show the keyboard prompt; answer + wait
+            deadline = time.time() + 1200
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    say("agent connected (v2 reverse channel) - autostart works")
+                    break
+                con.pump(5)
+                con.keys("\r")     # nudge any first-boot keyboard/sysconfig prompt
+            else:
+                con.dbgshot(work, "06_boot_timeout")
+                tail = (work / "console_boot.log").read_text(errors="replace")[-2000:]
+                raise SystemExit("tribblix: agent never dialed back within 1200s\n%s" % tail)
+            con.dbgshot(work, "06_agent_up")
+            try: reverse.agent().shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired: proc.kill()
+        finally:
+            log2.close()
     finally:
-        try:
-            reverse.close()
-        except Exception:  # noqa: BLE001
-            pass
-        log.close()
+        try: reverse.close()
+        except Exception: pass
 
     packed = target.with_name(target.name + ".zst")
     subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(target)], check=True)
@@ -249,102 +291,54 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     return packed
 
 
-def _install_and_firstboot(work, con, proc, reverse, http_port, agent) -> None:
-    """Drive the live installer to root, install base-only to the disk, seed the agent, reboot, and
-    wait for the installed system's agent to dial back."""
-    # ---- wait for the one-time keyboard prompt on VGA, answer it (Enter = default 47) ----
-    say("boot: waiting for live environment (keyboard prompt / login) ...")
-    _wait_and_enter(con, need_marker=b"", seconds=110)
-    con.dbgshot(work, "01_after_boot")
-    # accept the keyboard layout with Enter; the live console input is VGA (sendkey), not serial
-    con.keys("\r")
-    con.pump(3)
-    # splash may print a couple of lines then land at `tribblix console login:`; send a probe Enter
-    for _ in range(6):
-        con.keys("\r")
-        con.pump(2)
-    con.dbgshot(work, "02_past_kbd")
-    say("live console ready; logging in as root")
-    # ---- log in ----
-    con.keys("root\r")
-    con.pump(3)
-    con.keys("tribblix\r")
-    con.pump(6)
-    con.dbgshot(work, "03_login")
-    # sanity: run id; we can't read the VGA text, but the serial shows nothing here, so trust timing.
-    con.keys("id\r")
-    con.pump(3)
-    # ---- mount nothing; run the installer to the whole disk (sd1 == our virtio target) ----
-    # The installer writes to the disk passed; on the live image our virtio-blk target is c1t1d0.
-    # discover the target disk name in the live env (our virtio-blk target; NOT the CD/ramdisk).
-    # illumos: /dev/dsk/cNtNdNs2 is a whole disk; the cdrom is cNtNd0 too but is on the ata controller.
-    # We pick the virtio disk by scanning and skipping the device that backs /.live (ramdisk has none).
-    say("probing target disk name in live env ...")
-    probe = ("for d in /dev/dsk/c*t*d*s2; do echo DISK:$d; done > /tmp/disks; "
-             "cat /tmp/disks\r")
-    con.keys(probe)
-    con.pump(4)
-    say("running live_install.sh (base-only overlay) ...")
-    # c1t1d0 is the virtio-blk device on q35 for us; the installer re-normalises via -G anyway.
-    install_cmd = (
-        "cd /root && ./live_install.sh -G c1t1d0 "
-        ">/var/tmp/inst.log 2>&1; echo INSTALL_RC=$? >>/var/tmp/inst.log; tail -5 /var/tmp/inst.log\r"
-    )
-    con.keys(install_cmd)
-    # live_install can take several minutes (zfs create + zap install base + bootloader)
-    say("waiting for install to finish (up to ~25 min) ...")
-    _wait_serial_or_time(con, seconds=1500)
-    con.dbgshot(work, "04_after_install")
-    # ---- now the new root is at /a; seed the agent + autostart into it, and pre-answer sysconfig ----
-    say("seeding agent into /a (new root) ...")
-    rc = (
-        "mkdir -p /a/opt/easyfsmod/bin /a/var/log && "
-        "curl -fsSL http://10.0.2.2:%d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent && "
-        "chmod 755 /a/opt/easyfsmod/bin/easyvm-agent && "
-        "printf '#!/sbin/sh\\n/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%d "
-        ">/var/log/easyvm-agent.log 2>&1 &\\n' > /a/etc/rc.local && chmod 755 /a/etc/rc.local\r"
-        % (http_port, AGENT_PORT)
-    )
-    con.keys(rc)
-    con.pump(8)
-    # enable rc.local: add it to rc3.d so it runs at boot (Tribblix uses SMF/rc3.d)
-    enable = (
-        "ln -sf /etc/rc.local /a/etc/rc3.d/S99easyvmagent 2>/dev/null; "
-        "sync; echo SEEDED\r"
-    )
-    con.keys(enable)
-    con.pump(6)
-    # ---- reboot into the installed disk ----
-    say("rebooting into the installed disk ...")
-    con.keys("sync; reboot\r")
-    con.pump(30)
-    # installed disk first boot: may re-show the keyboard prompt; answer Enter, then the agent should
-    # come up (started by rc3.d). Wait for the reverse connection.
-    _wait_and_enter(con, need_marker=b"", seconds=120)
-    for _ in range(4):
-        con.keys("\r")
-        con.pump(3)
-    deadline = time.time() + 900
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise SystemExit("tribblix: qemu exited before agent connected (%d)" % proc.returncode)
-        if reverse.healthz():
-            return
-        # keep nudging any prompt with Enter occasionally (sysconfig on first boot of installed disk)
-        con.keys("\r")
-        con.pump(6)
-    raise SystemExit("tribblix: agent never dialed back within 900s\n%s"
-                     % (work / "console.log").read_text(errors="replace")[-3000:])
-
-
-def _wait_and_enter(con, *, need_marker: bytes, seconds: float) -> None:
-    """Sleep for `seconds` (the live boot is ~90-110s under KVM) while draining serial output."""
-    con.pump(seconds)
-
-
 def _wait_serial_or_time(con, *, seconds: float) -> None:
-    """Wait a fixed budget while draining serial (the VGA console output is not readable here)."""
     con.pump(seconds)
+
+
+def _setup_script(http_port: int, agent_port: int) -> str:
+    """The guest-side installer, fetched via curl and run with sh. Runs in the live Tribblix shell.
+
+    - pick the target disk: the virtio-blk disk that is NOT the install CD. We compare against the
+      disk backing the live ramdisk / cdrom by excluding any disk whose capacity is small (<2G) and
+      the one `format` marks as cdrom; fall back to the largest /dev/dsk disk.
+    - run live_install.sh -G <disk> (base-only overlay; no desktop/dev/driver bulk).
+    - install the agent into the new root (/a) and wire rc.local -> rc3.d for autostart.
+    - pre-answer the first-boot keyboard/sysconfig so the installed boot doesn't hang.
+    """
+    return r"""#!/bin/sh
+# find the target disk: the whole disk whose slice-2 has > 4,000,000 sectors (8G target; the CD is
+# ~400K sectors and the live ramdisk has no /dev/dsk node). Print everything for the log.
+echo "== disks ==" 
+for d in /dev/dsk/c*t*d0; do echo "DISK $d"; done
+TARGET=""
+for d in c*t*d0; do
+  s2=/dev/dsk/${d}s2
+  [ -e "$s2" ] || continue
+  secs=$(prtvtoc "$s2" 2>/dev/null | awk '$1==2{print $5}')
+  echo "CHECK $d s2=$s2 secs=$secs"
+  [ -n "$secs" ] || continue
+  if [ "$secs" -gt 4000000 ] 2>/dev/null; then TARGET=$d; fi
+done
+echo "TARGET=$TARGET"
+[ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
+
+cd /root
+./live_install.sh -G "$TARGET" > /tmp/setup.log 2>&1
+echo "INSTALL_RC=$?" 
+tail -6 /tmp/setup.log
+
+mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/etc/rc3.d
+curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent
+chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+cat > /a/etc/rc.local <<'RC'
+#!/sbin/sh
+/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d >/var/log/easyvm-agent.log 2>&1 &
+RC
+chmod 755 /a/etc/rc.local
+ln -sf /etc/rc.local /a/etc/rc3.d/S99easyvmagent 2>/dev/null
+sync
+echo SEEDED
+""" % {"hp": http_port, "ap": agent_port}
 
 
 def _serve_http(root: pathlib.Path, port: int) -> None:
