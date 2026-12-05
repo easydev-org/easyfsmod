@@ -1,0 +1,94 @@
+name: tribblix-probe3
+
+# TEMP: boot Tribblix minimal ISO long enough to reach a live login on serial, then drive it:
+# auto-login jack/jack, su to root (tribblix/tribblix), and confirm the install tooling exists
+# (live_install.sh, /usr/lib/zap, network). This proves the B1 unattended path. Normal action.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 依赖 + KVM
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl socat
+          sudo chmod 666 /dev/kvm || true
+      - name: 起 ISO，串口交互到 live login
+        run: |
+          set -eu
+          mkdir -p /tmp/t && cd /tmp/t
+          curl -sSL --retry 5 --retry-all-errors -C - -o tribblix.iso https://iso.tribblix.org/iso/tribblix-0m41.2-minimal.iso
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd OVMF_VARS.fd
+          qemu-img create -f qcow2 target.qcow2 8G
+          CPU=host; [ -e /dev/kvm ] || CPU=max
+          # serial over a unix socket so we can both read and WRITE
+          rm -f ser.sock
+          qemu-system-x86_64 \
+            -machine q35,accel=kvm:tcg,vmport=off -cpu "$CPU" -smp 2 -m 2048 \
+            -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+            -drive file=tribblix.iso,media=cdrom,readonly=on,if=none,id=cd \
+            -device ide-cd,drive=cd,bootindex=0 \
+            -drive file=target.qcow2,if=none,format=qcow2,id=hd \
+            -device virtio-blk-pci,drive=hd,bootindex=1 \
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+            -serial unix:ser.sock,server=on,wait=off -display none -no-reboot >qemu.log 2>&1 &
+          QPID=$!
+          echo "qemu pid $QPID"
+          python3 - "$QPID" <<'PY'
+          import socket, time, sys, os
+          qpid=int(sys.argv[1])
+          # wait for socket
+          s=None
+          for _ in range(120):
+              if os.path.exists("ser.sock"):
+                  try:
+                      s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect("ser.sock"); break
+                  except OSError: s=None
+              time.sleep(0.5)
+          if s is None: print("NO SERIAL SOCKET"); sys.exit(1)
+          s.settimeout(1.0)
+          buf=[]
+          def pump(seconds):
+              end=time.time()+seconds
+              while time.time()<end:
+                  try:
+                      d=s.recv(4096)
+                      if not d: break
+                      buf.append(d.decode("latin-1","replace")); 
+                  except Exception: pass
+          # 1) wait up to ~360s for "login:"
+          waited=0
+          while waited<360:
+              pump(5); waited+=5
+              txt="".join(buf)
+              if "login:" in txt[-2000:] or "tribblix login" in txt: break
+          print("== reached login? %s (waited %ds) ==" % ("login:" in "".join(buf), waited))
+          # show tail
+          print("---- TAIL ----"); print("".join(buf)[-1500:].replace("\r",""))
+          # 2) login as jack
+          s.sendall(b"jack\r"); pump(3)
+          s.sendall(b"jack\r"); pump(6)
+          print("---- AFTER jack login ----"); print("".join(buf)[-1200:].replace("\r",""))
+          # 3) su - root and probe tooling
+          s.sendall(b"su - root\r"); pump(3)
+          s.sendall(b"tribblix\r"); pump(5)
+          probe=("echo ===PROBE-TOP===; id; "
+                 "ls -la /root/live_install.sh /usr/lib/zap 2>&1; "
+                 "ls /.cdrom/pkgs 2>&1 | head; "
+                 "ifconfig -a 2>&1 | grep -E 'flags=|inet ' | head; "
+                 "zpool list 2>&1; "
+                 "echo ===PROBE-END===\r")
+          s.sendall(probe.encode()); pump(10)
+          print("---- AFTER root probe ----"); print("".join(buf)[-2500:].replace("\r",""))
+          try: os.kill(qpid, 15)
+          except Exception: pass
+          PY
