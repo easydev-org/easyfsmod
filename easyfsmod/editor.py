@@ -236,11 +236,13 @@ class Editor:
         ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE")
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
         if self.hotplug:
-            # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Only the direct-boot OSes
-            # (debian/alpine via -kernel) can hotplug this way for now; firmware OSes boot their own
-            # kernel and still work but their USB hotplug support is OS-specific (FreeBSD/illumos umass
-            # work; OpenBSD needs hotplugd; NetBSD umass).
+            # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Firmware-boot OSes
+            # (openbsd/illumos) keep their own bootloader (boot_mode="firmware"); direct-boot ones
+            # (debian/alpine) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs) — the
+            # machine is q35 for all, since the xHCI controller is a PCI device.
             machine = "q35,accel=kvm:tcg,vmport=off"
+            if self._appliance_name in ("openbsd", "illumos", "omnios"):
+                boot_mode = "firmware"
         elif self._appliance_name in ("openbsd", "illumos", "omnios"):
             # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"

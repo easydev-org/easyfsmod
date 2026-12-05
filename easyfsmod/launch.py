@@ -193,7 +193,7 @@ class Appliance:
         for p in (self.ovmf_code, self.ovmf_vars):
             if not pathlib.Path(p).exists():
                 raise SystemExit("easyfsmod: missing firmware %s" % p)
-        return [
+        argv = [
             "qemu-system-x86_64",
             "-machine", self._machine(),
             "-cpu", self._cpu(), "-smp", str(self.smp), "-m", str(self.mem_mib),
@@ -205,14 +205,22 @@ class Appliance:
             # the appliance disk: the firmware boots its OWN bootloader (index 0).
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "virtio-blk-pci,drive=appl,bootindex=0",
-            # the TARGET disk: attached storage to edit (index 1).
-            "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
-                      % (self.target, self.target_format),
-            "-device", "virtio-blk-pci,drive=target,bootindex=1",
             # the agent's channel
             "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
             "-device", "virtio-net-pci,netdev=agentnet",
-        ] + self.extra
+        ]
+        extra = list(self.extra)
+        if self.hotplug_usb:
+            # one xHCI controller; the target is hot-added as usb-storage later (OpenBSD/illumos umass).
+            extra += ["-device", "qemu-xhci,id=xhci"]
+        else:
+            # the TARGET disk: attached storage to edit (index 1).
+            argv += [
+                "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
+                          % (self.target, self.target_format),
+                "-device", "virtio-blk-pci,drive=target,bootindex=1",
+            ]
+        return argv + extra
 
     def _argv_macos(self) -> list[str]:
         """q35 + OpenCore(boot.img) + OVMF(rom/vars) + AppleSMC, boot a patched Recovery as the APFS
