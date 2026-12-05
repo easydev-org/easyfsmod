@@ -172,8 +172,15 @@ class Editor:
             __import__("time").sleep(0.5)
         if not dev:
             raise SystemExit("easyfsmod: hot-plugged disk never appeared in the guest")
+        # OpenBSD does not auto-create device nodes for a new disk; MAKEDEV the disk and its 'a'
+        # partition (mount uses /dev/sdNaN, mkfs uses the whole /dev/sdN). Keep _device as the whole
+        # disk; _resolve_device() appends 'a' for mount.
+        if self._appliance_name == "openbsd" and dev.startswith("/dev/sd"):
+            base = dev.rsplit("/", 1)[-1]
+            self.run("cd /dev && sh MAKEDEV %s 2>/dev/null || true; sh MAKEDEV %sa 2>/dev/null || true"
+                     % (base, base))
         self._hotplug_device = dev
-        self._device = dev   # subsequent mount/mkfs address it
+        self._device = dev   # whole disk (e.g. /dev/sd1); mount resolves /dev/sd1a
 
     @staticmethod
     def _dev_path(name: str) -> str:
@@ -192,21 +199,22 @@ class Editor:
         self._hotplug_device = None
 
     def _guest_disk_list(self) -> list[str]:
-        """Disks the guest currently sees. Names differ per OS; we probe /sys/block (linux) and the
-        BSD/illumos device dirs. Only used in hotplug mode."""
+        """Disks the guest currently sees. Names differ per OS; we probe each OS's authoritative source."""
         probes = [
-            "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'",           # linux
-            "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename",         # freebsd
-            "ls /dev/sd[0-9]* 2>/dev/null | xargs -n1 basename",         # openbsd/netbsd (sd)
-            "ls /dev/rdsk 2>/dev/null | grep -E '^c[0-9]+t[0-9]+d[0-9]+s0$'",  # illumos
+            # linux
+            "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'",
+            # freebsd: camcontrol / devfs da*
+            "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename",
+            # openbsd/netbsd: sysctl hw.disknames is authoritative (sd0:...,cd0:,sd1: -> sd0,sd1)
+            "sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' | grep -E '^sd[0-9]+$'",
+            # illumos
+            "ls /dev/rdsk 2>/dev/null | grep -E '^c[0-9]+t[0-9]+d[0-9]+s0$'",
         ]
-        out_names: list[str] = []
         for p in probes:
             code, out = self.run(p)
             if code == 0 and out.strip():
-                out_names = [x.strip() for x in out.split() if x.strip()]
-                break
-        return out_names
+                return [x.strip() for x in out.split() if x.strip()]
+        return []
 
     def _count_guest_disks(self) -> int:
         return len(self._guest_disk_list())
