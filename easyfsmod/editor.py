@@ -159,11 +159,10 @@ class Editor:
         self._hotplug_node = node
         before = set(self._guest_disk_list())
         self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
-        # illumos does not auto-create /dev nodes for a newly attached device; `devfsadm` does. Run it
-        # so /dev/rdsk/cXtYdZ appears (Linux/BSD create nodes in-kernel).
+        # illumos enumerates a new USB disk slowly (~10s) and needs devfsadm to create /dev nodes;
+        # give it a head start, then devfsadm + probe each round until it appears.
         if self._appliance_name == "omnios":
-            self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
-                     timeout=120)
+            __import__("time").sleep(10)
         # wait for a NEW disk name that was not present before (NOT "sorted last": the appliance's own
         # /dev/vda sorts after /dev/sda and would be picked by mistake).
         deadline = __import__("time").time() + 90
