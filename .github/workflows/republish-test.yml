@@ -1,0 +1,112 @@
+name: republish-test
+
+# TEMP: the real illumos-distro test — republish SUNWcs WITHOUT its perl dependency into a local IPS
+# repo, upgrade it, uninstall perl/python, and VERIFY the system still works. If this passes, we have a
+# repeatable "slim your own illumos" recipe. Normal action.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  republish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: KVM + OVMF
+        run: |
+          set -eu
+          sudo chmod 666 /dev/kvm || true
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd /tmp/OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/OVMF_VARS.fd
+          echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
+          echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
+      - name: 拉 omnios 盘
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/e/omnios
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/e/omnios")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-omnios-disk", d/"easyfsmod-omnios.raw.zst"))
+          t = d/"easyfsmod-omnios.raw"
+          if open(got,"rb").read(4) == b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got != t: got.rename(t)
+          print("ready", sorted(p.name for p in d.iterdir()))
+          PY
+      - name: 重发布 + 卸 perl/python + 验证
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EASYFSMOD_APPLIANCE_DIR: /tmp/e
+        run: |
+          set -eu
+          mkdir -p /tmp/e && cd /tmp/e
+          python3 - <<'PY'
+          import subprocess
+          from easyfsmod import Editor
+          target = "/tmp/e/target.qcow2"
+          subprocess.run(["qemu-img","create","-f","qcow2",target,"1G"],check=True)
+          script = r'''
+          set -e
+          echo "===== STEP 0: baseline =====" 
+          df -h / | tail -1; pkg list 2>/dev/null | grep -vc '^NAME$'
+          echo "===== STEP 1: dump installed SUNWcs manifest, bump version, drop perl deps =====" 
+          pkg contents -m SUNWcs 2>/dev/null > /tmp/SUNWcs.mf
+          wc -l /tmp/SUNWcs.mf
+          # bump version so pkg accepts it as an update (installed = 0.5.11-151060.0)
+          sed -i 's#pkg.fmri value=pkg://[^/]*/SUNWcs@[^ ]*#pkg.fmri value=pkg://omnios/SUNWcs@0.5.11-151060.99#' /tmp/SUNWcs.mf
+          grep 'pkg.fmri' /tmp/SUNWcs.mf | head -1
+          cat > /tmp/drop.mog <<'MOG'
+          <transform depend fmri=.*runtime/perl.* -> drop>
+          MOG
+          pkgmogrify /tmp/SUNWcs.mf /tmp/drop.mog > /tmp/SUNWcs.new 2>/tmp/mog.err || { echo "MOGIFY FAIL"; cat /tmp/mog.err; exit 1; }
+          echo "-- perl deps remaining (should be none):"; grep -E '^depend.*perl' /tmp/SUNWcs.new || echo "  (none)"
+          echo "===== STEP 2: create local repo, publish modified SUNWcs =====" 
+          rm -rf /tmp/repo && pkgrepo create /tmp/repo
+          pkgrepo set -s /tmp/repo publisher/prefix=omnios
+          pkgsend -s /tmp/repo publish -d / /tmp/SUNWcs.new 2>&1 | tail -8 || { echo "PKGSEND FAIL"; exit 1; }
+          echo "===== STEP 3: add repo as an origin of publisher omnios, upgrade SUNWcs =====" 
+          pkg set-publisher -g /tmp/repo omnios 2>&1 | tail -3 || true
+          pkg refresh --full 2>&1 | tail -3 || true
+          echo "-- available SUNWcs versions now:"; pkg list -a SUNWcs 2>/dev/null | head
+          echo "-- do the update:"; pkg update SUNWcs 2>&1 | tail -15 || echo "UPDATE rc=$?"
+          echo "===== STEP 4: now uninstall perl/python/gcc =====" 
+          for p in runtime/perl/module/sun-solaris runtime/perl runtime/python-313; do
+            echo "-- uninstall $p:"; yes | pkg uninstall -q "$p" 2>&1 | tail -3 || true
+          done
+          echo "-- pkg count now:"; pkg list 2>/dev/null | grep -vc '^NAME$'
+          echo "===== STEP 5: verify appliance =====" 
+          echo "-- intrd svc:"; svcs system/intrd 2>&1 | tail -1 || true
+          echo "-- agent svc:"; svcs site/easyvm-agent 2>&1 | tail -1 || true
+          echo "-- network:"; ifconfig -a 2>&1 | grep -E 'flags=|inet ' | head -3 || true
+          echo "-- zpool:"; zpool status 2>&1 | grep state | head -1 || true
+          echo "-- fs tools:"; for t in newfs mount zfs zpool pkg; do command -v $t >/dev/null && echo "ok $t" || echo "MISSING $t"; done
+          echo "-- physics: is intrd GOOD if disabled? svcs -x system/intrd:"; svcs -x 2>&1 | head -5 || true
+          echo "===== STEP 6: df + dataset refer =====" 
+          df -h / | tail -1
+          zfs list -o name,used,refer rpool/ROOT 2>/dev/null
+          echo REPUBLISH_DONE
+          '''
+          with Editor("/tmp/e", fs="illumos-zfs") as ed:
+              ed.open(target)
+              code, out = ed.run(script, timeout=3000)
+              print(out, flush=True)
+              print("rc=%d" % code, flush=True)
+          print("DONE", flush=True)
+          PY
