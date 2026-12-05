@@ -220,11 +220,10 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "# NetBSD boots root READ-ONLY and /dev has no device nodes; rescue has mknod(8) but no\n"
                 "# MAKEDEV. Build the nodes we need by hand (majors from sys/arch/amd64/conf/majors.amd64:\n"
                 "# ld block=19, wd block=0; NetBSD minor = unit*8 + part; ld0a=19,0; console/mem majors).\n"
-                "mkdir -p /dev 2>/dev/null || true\n"
-                "[ -e /dev/ld0a ] || mknod /dev/ld0a b 19 0 2>/dev/null || true\n"
-                "[ -e /dev/console ] || mknod /dev/console c 0 0 2>/dev/null || true\n"
-                "[ -e /dev/null ] || mknod /dev/null c 2 2 2>/dev/null || true\n"
-                "mount -u /dev/ld0a / 2>&1 || mount -u / 2>&1 || true\n"
+                "# The kernel already mounted root; /dev lives on it and is READ-ONLY, so mknod is\n"
+                "# impossible. Remount the EXISTING root rw via the mountpoint only (fstab has no root\n"
+                "# line, so `mount -u /` uses the current mount, not a device node).\n"
+                "mount -u / 2>&1 || mount -u -w / 2>&1 || true\n"
                 "mount -t kernfs kernfs /kern 2>/dev/null || true\n"
                 "mkdir -p /var/log /tmp /var/run 2>/dev/null || true\n"
                 "hostname easyfsmod-netbsd\n"
@@ -236,7 +235,9 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 ">/var/log/easyvm-agent.log 2>&1 &\n"
                 "sleep 2; echo '[efs] agent log:'; cat /var/log/easyvm-agent.log 2>/dev/null\n"
                 "echo '[efs] rc done'\n", mode=0o755)
-    _write_text(root / "etc/fstab", "/dev/ld0a\t/\tffs\trw\t0 0\nkernfs\t/kern\tkernfs\trw\t0 0\n")
+    # NO root line: the kernel's own root mount is what `mount -u /` updates; a `/dev/ld0a` line
+    # would make mount(8) stat a device node that cannot exist on the read-only /dev.
+    _write_text(root / "etc/fstab", "kernfs\t/kern\tkernfs\trw\t0 0\n")
     _write_text(root / "etc/rc.conf", 'hostname="easyfsmod-netbsd"\n')
     # NO console getty: the rescue set has no getty(8); the agent is started by /etc/rc (which echoes
     # to /dev/console). A `console` line pointing at a missing getty makes init respawn-fail in a loop.
