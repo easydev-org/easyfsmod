@@ -193,6 +193,17 @@ class Appliance:
         for p in (self.ovmf_code, self.ovmf_vars):
             if not pathlib.Path(p).exists():
                 raise SystemExit("easyfsmod: missing firmware %s" % p)
+        # qemu WRITES to the vars pflash. The system OVMF_VARS is read-only (a shared template), so copy
+        # it to a writable per-work file the first time (idempotent: a reboot keeps its NVRAM).
+        import shutil
+        vars_writable = self.work / "OVMF_VARS.fd"
+        if not vars_writable.exists() or pathlib.Path(self.ovmf_vars).resolve() != vars_writable.resolve():
+            try:
+                if not vars_writable.exists():
+                    shutil.copy2(self.ovmf_vars, vars_writable)
+            except OSError:
+                pass
+        ovmf_vars = str(vars_writable) if vars_writable.exists() else self.ovmf_vars
         argv = [
             "qemu-system-x86_64",
             "-machine", self._machine(),
@@ -201,7 +212,7 @@ class Appliance:
             "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
             # UEFI firmware: code pflash (read-only) + writable var store.
             "-drive", "if=pflash,format=raw,readonly=on,file=%s" % self.ovmf_code,
-            "-drive", "if=pflash,format=raw,file=%s" % self.ovmf_vars,
+            "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars,
             # the appliance disk: the firmware boots its OWN bootloader (index 0).
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
             "-device", "virtio-blk-pci,drive=appl,bootindex=0",
