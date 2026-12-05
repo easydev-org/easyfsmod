@@ -223,7 +223,8 @@ class Editor:
             cmd = ("sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' "
                    "| grep -E '^(sd|ld)[0-9]+$'")
         elif app == "freebsd":
-            cmd = "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename 2>/dev/null"
+            # rescue-only FreeBSD has no grep/xargs; plain `ls` lists the USB SCSI disks as /dev/daN.
+            cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
         else:  # linux / alpine
             cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
         code, out = self.run(cmd)
