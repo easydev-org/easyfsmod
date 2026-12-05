@@ -154,20 +154,31 @@ class Editor:
         """Hot-plug self.target into the live VM and discover its guest device name."""
         node = "hpx"
         self._hotplug_node = node
-        n_before = self._count_guest_disks()
+        before = set(self._guest_disk_list())
         self._hotplug_dev_id = self.app.hotplug_disk(self.target, fmt=self.target_fmt, node=node)
-        # wait for a NEW disk to appear (count grows)
+        # wait for a NEW disk name that was not present before (NOT "sorted last": the appliance's own
+        # /dev/vda sorts after /dev/sda and would be picked by mistake).
         deadline = __import__("time").time() + 60
         dev = None
         while __import__("time").time() < deadline:
-            dev = self._new_guest_disk(n_before)
-            if dev:
+            now = set(self._guest_disk_list())
+            new = now - before
+            if new:
+                dev = self._dev_path(sorted(new)[0])
                 break
             __import__("time").sleep(0.5)
         if not dev:
             raise SystemExit("easyfsmod: hot-plugged disk never appeared in the guest")
         self._hotplug_device = dev
         self._device = dev   # subsequent mount/mkfs address it
+
+    @staticmethod
+    def _dev_path(name: str) -> str:
+        if name.startswith("/dev"):
+            return name
+        if name.startswith("c"):        # illumos rdsk cXtYdZs0
+            return "/dev/rdsk/" + name
+        return "/dev/" + name
 
     def _hotplug_detach(self) -> None:
         if self.app is None or self._hotplug_dev_id is None:
