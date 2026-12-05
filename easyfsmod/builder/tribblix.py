@@ -319,7 +319,25 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
                 raise SystemExit("tribblix: guest did NOT fetch setup.sh - see shot 04a_fetch_failed")
             say("running setup.sh (install base-only + seed agent) ...")
             con.keys("sh setup.sh\r")
-            _wait_serial_or_time(con, seconds=1500)
+            # Detect real install progress host-side: live_install creates a zpool on target.raw, so
+            # its ALLOCATED blocks grow well beyond an empty 8G sparse file. Poll `du` (disk usage).
+            import subprocess as _sp
+            base_used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True) \
+                .stdout.split()[0]
+            say("target.raw disk-usage before install: %s MiB" % base_used)
+            ok = False
+            for _ in range(120):   # up to 1200s
+                used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True).stdout.split()[0]
+                if int(used) > int(base_used) + 200:   # >200 MiB written => install happened
+                    say("install detected (target.raw grew to %s MiB)" % used)
+                    ok = True
+                    break
+                time.sleep(10)
+            if not ok:
+                con.dbgshot(work, "04b_install_nogrow")
+                say("WARN: target.raw did not grow - install may have failed; see shot 04b")
+            time.sleep(60)   # let seed (agent+rc.local) finish
+            con.dbgshot(work, "04_installed")
             con.dbgshot(work, "04_installed")
         finally:
             try: proc.terminate(); proc.wait(timeout=30)
@@ -383,18 +401,37 @@ def _setup_script(http_port: int, agent_port: int) -> str:
     return r"""#!/bin/sh
 # find the target disk: the whole disk whose slice-2 has > 4,000,000 sectors (8G target; the CD is
 # ~400K sectors and the live ramdisk has no /dev/dsk node). Print everything for the log.
-echo "== disks ==" 
-for d in /dev/dsk/c*t*d0; do echo "DISK $d"; done
+echo "== disks =="
+# Enumerate whole disks from `format` (authoritative; lists even unlabeled disks with capacity).
+format </dev/null > /tmp/fmt.txt 2>&1
+cat /tmp/fmt.txt
+# disks are lines "  0. c1t0d0 <...>" ; pick the one tagged 'disk' (not 'cd/dvd') with the largest size.
 TARGET=""
-for d in c*t*d0; do
-  s2=/dev/dsk/${d}s2
-  [ -e "$s2" ] || continue
-  secs=$(prtvtoc "$s2" 2>/dev/null | awk '$1==2{print $5}')
-  echo "CHECK $d s2=$s2 secs=$secs"
-  [ -n "$secs" ] || continue
-  if [ "$secs" -gt 4000000 ] 2>/dev/null; then TARGET=$d; fi
+BEST=0
+for d in /dev/dsk/c*t*d*s2; do
+  [ -e "$d" ] || continue
+  name=$(basename "$d" | sed 's/s2$//')
+  # sector count of slice 2 if a label exists, else capacity from format
+  secs=$(prtvtoc "$d" 2>/dev/null | awk '$1==2{print $5}')
+  if [ -z "$secs" ] || [ "$secs" = "0" ] 2>/dev/null; then
+    # unlabeled: total sectors from fdisk
+    secs=$(fdisk -W - "$name" 2>/dev/null | awk '/total sectors/{print $1; exit}')
+  fi
+  echo "CHECK $name secs=$secs"
+  [ -z "$secs" ] && continue
+  if [ "$secs" -gt "$BEST" ] 2>/dev/null; then BEST=$secs; TARGET=$name; fi
 done
-echo "TARGET=$TARGET"
+# the target is our 8G virtio disk; the install CD is ~0.4G. Require > 2,000,000 sectors (~1G).
+if [ "${BEST:-0}" -lt 2000000 ] 2>/dev/null; then
+  # fallback: any c*t*d* that is not the boot cd c1t0d0
+  for d in /dev/dsk/c*t*d*s2; do
+    [ -e "$d" ] || continue
+    n=$(basename "$d" | sed 's/s2$//')
+    [ "$n" = "c1t0d0" ] && continue
+    TARGET=$n; BEST=9999999; break
+  done
+fi
+echo "TARGET=$TARGET BEST=$BEST"
 [ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
 
 cd /root
