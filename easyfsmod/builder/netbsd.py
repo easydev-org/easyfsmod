@@ -231,8 +231,9 @@ def build_rescue_appliance(work: pathlib.Path) -> pathlib.Path:
                 "echo '[efs] rc done'\n", mode=0o755)
     _write_text(root / "etc/fstab", "/dev/ld0a\t/\tffs\trw\t0 0\nkernfs\t/kern\tkernfs\trw\t0 0\n")
     _write_text(root / "etc/rc.conf", 'hostname="easyfsmod-netbsd"\n')
-    _write_text(root / "etc/ttys",
-                'console\t"/rescue/rescue" 3wire\tvt100\ton secure\n')
+    # NO console getty: the rescue set has no getty(8); the agent is started by /etc/rc (which echoes
+    # to /dev/console). A `console` line pointing at a missing getty makes init respawn-fail in a loop.
+    _write_text(root / "etc/ttys", "")
 
     from .agent_inject import fetch_agent
     agent = fetch_agent(work, "netbsd")
