@@ -1,0 +1,47 @@
+name: tribblix-probe2
+
+# TEMP: boot the Tribblix minimal ISO correctly (KVM perms + cpu model) and capture the SERIAL console.
+# The ISO's loader.conf has console="text,ttya,..." so ttya (com1) should show the login prompt. If we
+# see "tribblix login:" on serial, we can drive the install over serial (like the OpenBSD path).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 依赖 + KVM
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm || echo "NO KVM"
+      - name: 起 ISO，串口抓 console
+        run: |
+          set -eu
+          mkdir -p /tmp/t && cd /tmp/t
+          curl -sSL --retry 5 --retry-all-errors -C - -o tribblix.iso https://iso.tribblix.org/iso/tribblix-0m41.2-minimal.iso
+          ls -la tribblix.iso
+          cp /usr/share/OVMF/OVMF_CODE_4M.fd OVMF_CODE.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd OVMF_VARS.fd
+          qemu-img create -f qcow2 target.qcow2 8G
+          CPU=host; [ -e /dev/kvm ] || CPU=max
+          echo "booting ISO (q35+OVMF, serial->ttyS0, ${CPU})..."
+          timeout 150 qemu-system-x86_64 \
+            -machine q35,accel=kvm:tcg,vmport=off -cpu "$CPU" -smp 2 -m 2048 \
+            -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+            -drive file=tribblix.iso,media=cdrom,readonly=on,if=none,id=cd \
+            -device ide-cd,drive=cd,bootindex=0 \
+            -drive file=target.qcow2,if=none,format=qcow2,id=hd \
+            -device virtio-blk-pci,drive=hd,bootindex=1 \
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+            -serial file:console.log -display none -no-reboot || true
+          echo "===== CONSOLE size ====="; ls -la console.log
+          echo "===== last 120 lines ====="; tail -120 console.log | tr -d '\r'
+          echo "===== hints ====="; grep -aiE "login:|tribblix|boot|reboot|panic|kernel|mount" console.log | tail -30 | tr -d '\r'
