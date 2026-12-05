@@ -40,9 +40,14 @@ class Appliance:
                  boot_mode: str = "direct",
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
                  macos_assets: dict | None = None,
-                 macos_bootstrap: pathlib.Path | str | None = None):
+                 macos_bootstrap: pathlib.Path | str | None = None,
+                 hotplug_usb: bool = False):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
+        # hotplug_usb: q35 + one xHCI controller, and the TARGET disk is NOT attached at boot — it is
+        # hot-added later as `usb-storage` via QMP (see hotplug_disk). This is the "one VM, many disks"
+        # mode. `target` may be None in this mode.
+        self.hotplug_usb = hotplug_usb
         # boot_mode:
         #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - Linux, FreeBSD, NetBSD.
         #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos.
@@ -56,7 +61,7 @@ class Appliance:
         self.macos_bootstrap = pathlib.Path(macos_bootstrap) if macos_bootstrap else None
         self.kernel = pathlib.Path(kernel) if kernel else None
         self.appliance_disk = pathlib.Path(appliance_disk)
-        self.target = pathlib.Path(target)
+        self.target = pathlib.Path(target) if target else None
         self.target_format = target_format
         self.append = append
         self.mem_mib = mem_mib
@@ -82,7 +87,11 @@ class Appliance:
 
     def _machine(self) -> str:
         accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
-        return self.machine.replace("accel=kvm:tcg", "accel=" + accel)
+        m = self.machine
+        if self.hotplug_usb and m == MACHINE:
+            # USB hotplug needs a PCI bus (qemu-xhci is a PCI device); microvm has none. Default to q35.
+            m = "q35,accel=kvm:tcg,vmport=off"
+        return m.replace("accel=kvm:tcg", "accel=" + accel)
 
     def _cpu(self) -> str:
         # `-cpu max` under KVM often fails (KVM wants `host` or a named model), and with
@@ -111,7 +120,9 @@ class Appliance:
                 % (kvm, os.getuid()))
 
     def argv(self) -> list[str]:
-        paths = [self.appliance_disk, self.target]
+        paths = [self.appliance_disk]
+        if self.target is not None:
+            paths.append(self.target)
         if self.boot_mode == "direct" and self.kernel is not None:
             paths.append(self.kernel)
         for p in paths:
@@ -127,7 +138,16 @@ class Appliance:
         return self._argv_direct()
 
     def _argv_direct(self) -> list[str]:
-        return [
+        q35 = self._machine().startswith("q35")
+        # On q35 the bus is PCIe, so devices are virtio-*-pci; on microvm they are virtio-*-device (MMIO).
+        blk = "virtio-blk-pci" if q35 else "virtio-blk-device"
+        net = "virtio-net-pci" if q35 else "virtio-net-device"
+        extra = list(self.extra)
+        if q35 and self.hotplug_usb:
+            # ONE xHCI controller at boot; then disks are hot-added/removed as usb-storage on bus
+            # xhci.0 (no PCIe root-port reservation needed — USB is the cross-OS hotplug path).
+            extra += ["-device", "qemu-xhci,id=xhci"]
+        argv = [
             "qemu-system-x86_64",
             "-machine", self._machine(),
             "-cpu", self._cpu(), "-smp", str(self.smp), "-m", str(self.mem_mib),
@@ -135,22 +155,24 @@ class Appliance:
             "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
             # /dev/vda - the appliance
             "-drive", "file=%s,if=none,format=raw,discard=unmap,id=appl" % self.appliance_disk,
-            "-device", "virtio-blk-device,drive=appl",
-            # /dev/vdb - the TARGET
-            "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
-                      % (self.target, self.target_format),
-            "-device", "virtio-blk-device,drive=target",
-            # the agent's channel. TWO shapes at once for a smooth migration:
-            #   - NEW agent (v0.0.8+): DIALS OUT to 10.0.2.2:<agent_port> -> ReverseAgentServer.
-            #   - OLD agent (<=v0.0.7): LISTENS on guest:<agent_port>; `hostfwd` reaches it over HTTP.
-            # Both cost nothing when unused; the probe below prefers the reverse channel.
+            "-device", "%s,drive=appl" % blk,
+            # the TARGET disk. In USB-hotplug mode the target is hot-added later, so it is NOT attached
+            # at boot (self.target may be empty); otherwise it is the second block device (/dev/vdb).
             "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
-            "-device", "virtio-net-device,netdev=agentnet",
+            "-device", "%s,netdev=agentnet" % net,
             "-kernel", str(self.kernel),
-            # FreeBSD 的 virtio 驱动需要 non-legacy MMIO（否则挂不到 vtbd0）；对 Linux 无害。
-            "-global", "virtio-mmio.force-legacy=false",
-            "-append", self.append,
-        ] + self.extra
+        ]
+        if not (q35 and self.hotplug_usb):
+            argv += [
+                "-drive", "file=%s,if=none,format=%s,discard=unmap,id=target"
+                          % (self.target, self.target_format),
+                "-device", "%s,drive=target" % blk,
+            ]
+        # FreeBSD 的 virtio 驱动需要 non-legacy MMIO（否则挂不到 vtbd0）；对 Linux 无害。q35 无 MMIO。
+        if not q35:
+            argv += ["-global", "virtio-mmio.force-legacy=false"]
+        argv += ["-append", self.append]
+        return argv + extra
 
     def _argv_firmware(self) -> list[str]:
         """q35 + OVMF + boot the appliance's OWN bootloader (OpenBSD, illumos).
@@ -444,6 +466,49 @@ class Appliance:
         """Type an ASCII string one key at a time (sendkey)."""
         for ch in text:
             self.sendkey(_keyname(ch))
+
+    # ------------------------------------------------------------------ USB hotplug (one VM, many disks)
+    #
+    # q35 + one `qemu-xhci` controller at boot, then each target disk is attached/detached at RUNTIME as
+    # `usb-storage` on bus `xhci.0`. The guest sees it as a USB mass-storage disk (Linux /dev/sdN,
+    # FreeBSD da*, NetBSD sd*, OpenBSD sd*, illumos via scsa2usb) — the ONE dynamic-disk mechanism every
+    # OS supports. No PCIe root-port reservation, no reboot.
+    def hotplug_disk(self, path: pathlib.Path | str, *, fmt: str = "qcow2",
+                     node: str = "hp0") -> str:
+        """Attach `path` as a usb-storage disk at runtime. Returns the device id (for unplug_disk)."""
+        path = str(path)
+        # 1) add a block backend node
+        self.qmp("blockdev-add", **{"driver": fmt, "node-name": node,
+                                    "file": {"driver": "file", "filename": path}})
+        # 2) add the usb-storage device on the xhci bus
+        dev_id = "usb-" + node
+        self.qmp("device_add", **{"driver": "usb-storage", "bus": "xhci.0",
+                                  "drive": node, "id": dev_id})
+        return dev_id
+
+    def unplug_disk(self, dev_id: str, *, node: str = "hp0", timeout: float = 30) -> None:
+        """Detach a hotplugged usb-storage disk and release its backend."""
+        self.qmp("device_del", **{"id": dev_id})
+        # wait for the guest to release the device (DEVICE_DELETED) before dropping the backend
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self._device_present(dev_id):
+                break
+            time.sleep(0.3)
+        try:
+            self.qmp("blockdev-del", **{"node-name": node})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _device_present(self, dev_id: str) -> bool:
+        try:
+            for d in self.qmp("query-pci") or []:
+                for dev in (d.get("devices") or []):
+                    if dev.get("qdev_id") == dev_id:
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def console_text(self, n: int = 200000) -> str:
         return self._console_tail(n)

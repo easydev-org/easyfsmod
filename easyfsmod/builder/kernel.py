@@ -130,6 +130,15 @@ REQUIRED = [
     # 分区盘支持在内核侧必须：GPT(EFI) 与 MBR 分区表解析都内建，qemu 挂的分区盘才能被认。
     "CONFIG_EFI_PARTITION=y",
     "CONFIG_MSDOS_PARTITION=y",
+    # = USB 热插拔（q35）：qemu-xhci + usb-storage 挂新盘，guest 认成 /dev/sdN（SCSI 磁盘）。
+    # 这是"一 VM 常驻、动态换盘"的通用路径（umass/sd 在各 OS 都有）。==============
+    "CONFIG_USB=y",
+    "CONFIG_USB_XHCI_HCD=y",
+    "CONFIG_USB_STORAGE=y",
+    "CONFIG_BLK_DEV_SD=y",
+    # = PCIe/ACPI 热插拔（q35）：让 ACPI 报热插拔事件（USB 控制器在 PCI 上，q35 需要）。==
+    "CONFIG_HOTPLUG_PCI=y",
+    "CONFIG_HOTPLUG_PCI_ACPI=y",
 ]
 # 注意：基线是零模块（=m:0），initramfs 不参与挂根；这里不再强制 BLK_DEV_INITRD。
 
