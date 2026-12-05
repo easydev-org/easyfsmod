@@ -210,6 +210,19 @@ class Editor:
         if self.app is None or self._hotplug_dev_id is None:
             return
         self.app.unplug_disk(self._hotplug_dev_id, node=self._hotplug_node or "hpx")
+        # The guest must ALSO forget the disk before the next open(): FreeBSD's CAM/da node lags the
+        # QMP detach (MEASURED: /dev/da0 lingers after device_del, so the next disk reuses da0 and the
+        # before/after diff sees no new disk). Poll the guest until the disk is gone, nudging CAM.
+        deadline = __import__("time").time() + 30
+        while __import__("time").time() < deadline:
+            try:
+                if not self._guest_disk_list():
+                    break
+                if self._appliance_name == "freebsd":
+                    self.run("/sbin/camcontrol rescan all 2>/dev/null || true", timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
+            __import__("time").sleep(1)
         self._hotplug_dev_id = None
         self._hotplug_node = None
         self._hotplug_device = None
