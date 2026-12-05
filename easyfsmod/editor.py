@@ -210,13 +210,22 @@ class Editor:
         if self.app is None or self._hotplug_dev_id is None:
             return
         self.app.unplug_disk(self._hotplug_dev_id, node=self._hotplug_node or "hpx")
-        # The guest must ALSO forget the disk before the next open(): FreeBSD's CAM/da node lags the
-        # QMP detach (MEASURED: /dev/da0 lingers after device_del, so the next disk reuses da0 and the
-        # before/after diff sees no new disk). Poll the guest until the disk is gone, nudging CAM.
-        deadline = __import__("time").time() + 30
-        while __import__("time").time() < deadline:
+        # The guest must ALSO forget THIS disk before the next open(): the guest's view lags the QMP
+        # detach (FreeBSD CAM /dev/daN, illumos /dev/rdsk/cXtYdZ after devfsadm). Wait for THIS disk's
+        # own name to disappear — NOT "the list is empty" (the boot disk never goes away).
+        attached = self._hotplug_device or ""
+        # the bare name we detect (e.g. sd1, da0, c3t0d0) — strip /dev[/rdsk]/ and any trailing slice/a
+        base = attached.rsplit("/", 1)[-1]
+        for suf in ("a", "s0", "p1"):
+            if base.endswith(suf) and len(base) > len(suf):
+                base = base[: -len(suf)]
+        deadline = __import__("time").time() + 40
+        while base and __import__("time").time() < deadline:
             try:
-                if not self._guest_disk_list():
+                if self._appliance_name == "omnios":
+                    self.run("/usr/sbin/devfsadm -C 2>/dev/null || /usr/sbin/devfsadm 2>/dev/null || true",
+                             timeout=30)
+                if base not in self._guest_disk_list():
                     break
                 if self._appliance_name == "freebsd":
                     self.run("/sbin/camcontrol rescan all 2>/dev/null || true", timeout=15)
