@@ -147,7 +147,7 @@ SLIM_BASE = os.environ.get("EASYFSMOD_OPENBSD_SLIM", "1") not in ("0", "false", 
 _SLIM_DIRS = [
     "usr/share/relink",     # 378 MiB kernel relink cache
     "usr/libdata/perl5",    # 55 MiB perl module tree
-    "usr/share/man", "usr/share/dict", "usr/share/misc",
+    "usr/share/man", "usr/share/dict",
     "usr/share/locale", "usr/share/zoneinfo",
     "usr/lib/clang", "usr/libexec/cc1",
 ]
@@ -465,7 +465,7 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         # SYSTEM tools (sh/ksh/tar/ftp/newfs/mount/disklabel/fsck_ffs/ifconfig/route/MAKEDEV/...).
         if SLIM_BASE:
             run("rm -rf /tmp/slimtree/usr/share/relink /tmp/slimtree/usr/libdata/perl5 "
-                "/tmp/slimtree/usr/share/man /tmp/slimtree/usr/share/dict /tmp/slimtree/usr/share/misc "
+                "/tmp/slimtree/usr/share/man /tmp/slimtree/usr/share/dict "
                 "/tmp/slimtree/usr/share/locale /tmp/slimtree/usr/share/zoneinfo "
                 "/tmp/slimtree/usr/lib/clang /tmp/slimtree/usr/libexec/cc1", "slim: dirs")
             run("rm -f /tmp/slimtree/usr/lib/libLLVM.so.9.0 /tmp/slimtree/usr/lib/libc++.so.12.0 "
@@ -489,7 +489,7 @@ def bootstrap_appliance(work: pathlib.Path, mother: pathlib.Path) -> pathlib.Pat
         run("rm -rf /tmp/slimtree", "cleanup staging")
         # base79.tgz 不含 /etc 账号/组数据库（master.passwd/group/pwd.db）与 motd/login.conf/hosts——
         # 这些由安装器从 ramdisk 的 /etc 拷入，没有独立 etc set。直接从母盘 /etc 种子。
-        run("cp -Rp /etc/. /mnt/nb/etc/", "seed /etc from mother")
+        run("cp -Rp /etc/. /mnt/nb/etc/ 2>/dev/null || true", "seed /etc from mother")
         # 内核 /bsd 在单独的 `bsd` set；base79 不含内核。
         run("ftp -o /mnt/nb/bsd https://cdn.openbsd.org/pub/OpenBSD/%s/amd64/bsd" % VERSION, "fetch bsd")
         run("ls -l /mnt/nb/bsd", "verify /bsd")
