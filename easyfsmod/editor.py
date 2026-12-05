@@ -164,7 +164,11 @@ class Editor:
         deadline = __import__("time").time() + 60
         dev = None
         while __import__("time").time() < deadline:
-            now = set(self._guest_disk_list())
+            try:
+                now = set(self._guest_disk_list())
+            except Exception:  # noqa: BLE001  (agent may briefly drop during the hotplug event)
+                __import__("time").sleep(1)
+                continue
             new = now - before
             if new:
                 dev = self._dev_path(sorted(new)[0])
@@ -207,8 +211,8 @@ class Editor:
             "ls /dev/da[0-9]* 2>/dev/null | xargs -n1 basename",
             # openbsd/netbsd: sysctl hw.disknames is authoritative (sd0:...,cd0:,sd1: -> sd0,sd1)
             "sysctl -n hw.disknames 2>/dev/null | tr ',' '\\n' | sed -E 's/:.*//' | grep -E '^sd[0-9]+$'",
-            # illumos
-            "ls /dev/rdsk 2>/dev/null | grep -E '^c[0-9]+t[0-9]+d[0-9]+s0$'",
+            # illumos: whole-disk names cXtYdZ (strip the sN slice). head bounds the output.
+            "ls /dev/rdsk 2>/dev/null | sed -E 's/^(\\(c[0-9]+t[0-9]+d[0-9]+)\\)s[0-9]+$/\\1/' | grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | sort -u | head -40",
         ]
         for p in probes:
             code, out = self.run(p)
