@@ -238,8 +238,8 @@ def _require_kvm(accel: str) -> None:
 def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target)."""
     _require_kvm(accel)
-    mon_path = work / "mon.sock"; ser_path = work / "ser.sock"
-    for pth in (mon_path, ser_path):
+    mon_path = work / "mon.sock"; ser_path = work / "ser.sock"; qmp_path = work / "qmp.sock"
+    for pth in (mon_path, ser_path, qmp_path):
         try: pth.unlink()
         except FileNotFoundError: pass
     ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
@@ -278,7 +278,7 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     cmd += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
             "-serial", "unix:%s,server=on,wait=off" % ser_path,
             "-monitor", "unix:%s,server=on,wait=off" % mon_path,
-            "-qmp", "unix:%s,server=on,wait=off" % (work / "qmp.sock"),
+            "-qmp", "unix:%s,server=on,wait=off" % qmp_path,
             "-display", "none", "-no-reboot"]
     log = open(work / ("console_%s.log" % ("worker" if worker else ("boot" if boot_from_disk else "inst"))), "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
