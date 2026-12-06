@@ -285,8 +285,523 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
+    from ..agent import ReverseAgentServer
+    reverse = ReverseAgentServer(AGENT_PORT).start()
+    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    cpu = os.environ.get("EASYFSMOD_CPU", "host")
+
+    try:
+        # ============ PHASE 1: install base-only Tribblix onto the target ============
+        say("PHASE 1: boot ISO, install base-only to target")
+        proc, con, log1 = _qemu(work, iso, target, boot_from_disk=False, accel=accel, cpu=cpu)
+        try:
+            _drive_to_live_root(work, con)
+            # Serve a setup.sh that does the whole install+seed inside the guest (disk detection,
+            # live_install, agent install, rc.local). We just type one short command — robust against
+            # sendkey char mangling and lets us keep the logic in a real file.
+            setup = _setup_script(http_port, AGENT_PORT)
+            (httpdir / "setup.sh").write_text(setup)
+            (httpdir / "setup.sh").chmod(0o644)
+            (httpdir / "phase2.sh").write_text(_phase2_script(http_port, AGENT_PORT))
+            (httpdir / "phase2.sh").chmod(0o644)
+            say("fetching setup.sh in guest (simple discrete commands) ...")
+            url = "http://10.0.2.2:%d/setup.sh" % http_port
+            # short, discrete lines (avoid long sendkey strings that can drop chars)
+            # network is already up in the live image (vioif gets DHCP); fetch with plain wget
+            # (default saves to ./setup.sh) — NO -O, NO uppercase PATH, to dodge sendkey quirks.
+            steps = [
+                "cd /tmp",
+                "rm -f setup.sh",
+                "wget %s" % url,
+                "ls -l setup.sh",
+            ]
+            for line in steps:
+                con.keys(line + "\r"); con.pump(2)
+            # confirm the HTTP server saw the fetch
+            for _ in range(40):
+                if (httpdir / ".setup_fetched").exists():
+                    say("setup.sh FETCHED by guest")
+                    break
+                time.sleep(3)
+            else:
+                con.dbgshot(work, "04a_fetch_failed")
+                raise SystemExit("tribblix: guest did NOT fetch setup.sh - see shot 04a_fetch_failed")
+            say("running setup.sh (install base-only + seed agent) ...")
+            con.keys("sh setup.sh\r")
+            # Detect real install progress host-side: live_install creates a zpool on target.raw, so
+            # its ALLOCATED blocks grow well beyond an empty 8G sparse file. Poll `du` (disk usage).
+            import subprocess as _sp
+            base_used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True) \
+                .stdout.split()[0]
+            say("target.raw disk-usage before install: %s MiB" % base_used)
+            ok = False
+            for _ in range(120):   # up to 1200s
+                used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True).stdout.split()[0]
+                if int(used) > int(base_used) + 200:   # >200 MiB written => install happened
+                    say("install detected (target.raw grew to %s MiB)" % used)
+                    ok = True
+                    break
+                time.sleep(10)
+            if not ok:
+                con.dbgshot(work, "04b_install_nogrow")
+                say("WARN: target.raw did not grow - install may have failed; see shot 04b")
+            time.sleep(120)  # let live_install finish (bootloader/reconfigure) before powering off
+            con.dbgshot(work, "04_installed")
+        finally:
+            try: proc.terminate(); proc.wait(timeout=30)
+            except Exception: proc.kill()
+            log1.close()
+            try: con.mon.close() if con.mon else None
+            except Exception: pass
+
+        # ============ PHASE 2: boot from installed disk, wait for agent ============
+        say("PHASE 2: boot installed disk, wait for agent reverse connection")
+        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        try:
+            # wait for the installed system to finish booting (login prompt ~60-90s)
+            con.pump(95)
+            # log in as root on the installed system
+            con.keys("root\r"); con.pump(3)
+            con.keys("tribblix\r"); con.pump(6)
+            con.dbgshot(work, "05b_installed_login")
+            # bring up networking the illumos way (the installed system uses ipadm/svc-network). Try
+            # the standard physical service + DHCP, then a static fallback.
+            net = [
+                "svcadm enable network/physical:default",
+                "svcadm enable network/ip-interface-management:default 2>/dev/null",
+                "ipadm create-if vioif0 2>/dev/null",
+                "ipadm create-addr -T dhcp vioif0/v4 2>/dev/null",
+                "ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4static 2>/dev/null",
+                "ipadm show-addr vioif0/v4",
+                "ifconfig vioif0",
+            ]
+            for line in net:
+                con.keys(line + "\r"); con.pump(2)
+            # fetch + run phase2.sh (installs agent + SMF service + starts it)
+            url = "http://10.0.2.2:%d/phase2.sh" % http_port
+            con.keys("cd /tmp; rm -f phase2.sh; wget %s\r" % url); con.pump(4)
+            con.keys("sh phase2.sh\r"); con.pump(10)
+            con.dbgshot(work, "05c_phase2_ran")
+            # poll for the reverse connection (this boot had phase2.sh configure things)
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    say("agent connected (phase-2 config boot)")
+                    break
+                con.pump(5)
+            else:
+                con.dbgshot(work, "06_boot_timeout")
+                raise SystemExit("tribblix: agent never dialed back within 600s (phase2)")
+            # power this VM off cleanly, then COLD BOOT to prove autostart (network + agent with no
+            # manual steps — this is what makes the disk usable as an appliance / bootstrap worker).
+            try: reverse.agent().shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired: proc.kill()
+        finally:
+            log2.close()
+
+        # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
+        say("PHASE 3: cold boot installed disk, verify agent autostarts")
+        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        try:
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix: phase3 qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    say("AUTOSTART OK: agent connected on cold boot with no manual input")
+                    break
+                con.pump(5)
+            else:
+                con.dbgshot(work, "07_autostart_failed")
+                raise SystemExit("tribblix: agent did NOT autostart on cold boot within 600s")
+            try: reverse.agent().shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired: proc.kill()
+        finally:
+            log3.close()
+    finally:
+        try: reverse.close()
+        except Exception: pass
+
+    # The target is an 8G raw that qemu wrote densely (mostly zero blocks in the sparse tail). Punch
+    # the all-zero blocks back into holes before compressing — the difference between a ~590M image
+    # and a ~50M one (zstd of holes vs zstd of realised zeros).
+    say("punching zero holes into target.raw ...")
+    subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
+    packed = target.with_name(target.name + ".zst")
+    subprocess.run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(target)], check=True)
+    say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
+def _wait_serial_or_time(con, *, seconds: float) -> None:
+    con.pump(seconds)
+
+
+def _setup_script(http_port: int, agent_port: int) -> str:
+    """The guest-side installer, fetched via curl and run with sh. Runs in the live Tribblix shell.
+
+    - pick the target disk: the virtio-blk disk that is NOT the install CD. We compare against the
+      disk backing the live ramdisk / cdrom by excluding any disk whose capacity is small (<2G) and
+      the one `format` marks as cdrom; fall back to the largest /dev/dsk disk.
+    - run live_install.sh -G <disk> (base-only overlay; no desktop/dev/driver bulk).
+    - install the agent into the new root (/a) and wire rc.local -> rc3.d for autostart.
+    - pre-answer the first-boot keyboard/sysconfig so the installed boot doesn't hang.
+    """
+    return r"""#!/bin/sh
+# find the target disk: the whole disk whose slice-2 has > 4,000,000 sectors (8G target; the CD is
+# ~400K sectors and the live ramdisk has no /dev/dsk node). Print everything for the log.
+echo "== disks =="
+# Enumerate whole disks from `format` (authoritative; lists even unlabeled disks with capacity).
+format </dev/null > /tmp/fmt.txt 2>&1
+cat /tmp/fmt.txt
+# disks are lines "  0. c1t0d0 <...>" ; pick the one tagged 'disk' (not 'cd/dvd') with the largest size.
+TARGET=""
+BEST=0
+for d in /dev/dsk/c*t*d*s2; do
+  [ -e "$d" ] || continue
+  name=$(basename "$d" | sed 's/s2$//')
+  # sector count of slice 2 if a label exists, else capacity from format
+  secs=$(prtvtoc "$d" 2>/dev/null | awk '$1==2{print $5}')
+  if [ -z "$secs" ] || [ "$secs" = "0" ] 2>/dev/null; then
+    # unlabeled: total sectors from fdisk
+    secs=$(fdisk -W - "$name" 2>/dev/null | awk '/total sectors/{print $1; exit}')
+  fi
+  echo "CHECK $name secs=$secs"
+  [ -z "$secs" ] && continue
+  if [ "$secs" -gt "$BEST" ] 2>/dev/null; then BEST=$secs; TARGET=$name; fi
+done
+# the target is our 8G virtio disk; the install CD is ~0.4G. Require > 2,000,000 sectors (~1G).
+if [ "${BEST:-0}" -lt 2000000 ] 2>/dev/null; then
+  # fallback: any c*t*d* that is not the boot cd c1t0d0
+  for d in /dev/dsk/c*t*d*s2; do
+    [ -e "$d" ] || continue
+    n=$(basename "$d" | sed 's/s2$//')
+    [ "$n" = "c1t0d0" ] && continue
+    TARGET=$n; BEST=9999999; break
+  done
+fi
+echo "TARGET=$TARGET BEST=$BEST"
+[ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
+
+cd /root
+# The default 2g swap zvol is the main laid-down bloat (zstd can't shrink ZFS-committed blocks).
+# Passing -s in any form makes live_install's getopts bail, so instead EDIT the script's default
+# SWAPSIZE to a tiny value, then run the plain known-good invocation. (Backup in case sed misses.)
+sed -i 's/^SWAPSIZE="2g"/SWAPSIZE="64m"/' live_install.sh
+grep '^SWAPSIZE=' live_install.sh
+./live_install.sh -G "$TARGET" > /tmp/setup.log 2>&1
+echo "INSTALL_RC=$?" 
+tail -6 /tmp/setup.log
+
+# agent install is done in phase 2 (inside the booted installed system), not here.
+sync
+echo INSTALLED
+echo SEEDED
+""" % {"hp": http_port, "ap": agent_port}
+
+
+def _phase2_script(http_port: int, agent_port: int) -> str:
+    """Runs INSIDE the booted installed Tribblix system (real root): fetch the agent, install it as an
+    SMF service, start it. Networking is already brought up by the caller."""
+    return r"""#!/bin/sh
+set -x
+mkdir -p /opt/easyfsmod/bin /var/log
+cd /tmp
+rm -f easyvm-agent
+curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o easyvm-agent || wget http://10.0.2.2:%(hp)d/easyvm-agent
+mv -f easyvm-agent /opt/easyfsmod/bin/easyvm-agent
+chmod 755 /opt/easyfsmod/bin/easyvm-agent
+ls -l /opt/easyfsmod/bin/easyvm-agent
+cat > /opt/easyfsmod/bin/agent-up.sh <<'SH'
+#!/sbin/sh
+# Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
+# is unreliable, so we do it explicitly here; then exec the agent on the v2 reverse channel.
+/sbin/ifconfig vioif0 plumb 2>/dev/null || true
+/sbin/ipadm create-if vioif0 2>/dev/null || true
+/sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+/sbin/route add default 10.0.2.2 2>/dev/null || true
+exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+SH
+chmod 755 /opt/easyfsmod/bin/agent-up.sh
+
+# SMF manifest -> import now (real root) and enable
+mkdir -p /lib/svc/manifest/site
+cat > /lib/svc/manifest/site/easyvm-agent.xml <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<service_bundle type="manifest" name="easyvm-agent">
+  <service name="site/easyvm-agent" type="service" version="1">
+    <create_default_instance enabled="true"/>
+    <single_instance/>
+    <dependency name="network" grouping="optional_all" restart_on="none" type="service">
+      <service_fmri value="svc:/network/physical:default"/>
+    </dependency>
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/agent-up.sh" timeout_seconds="180">
+      <method_context><method_credential user="root"/></method_context>
+    </exec_method>
+    <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
+    <property_group name="restarter" type="framework">
+      <propval name="duration" type="astring" value="contract"/>
+    </property_group>
+  </service>
+</service_bundle>
+XML
+svccfg import /lib/svc/manifest/site/easyvm-agent.xml
+svcadm enable site/easyvm-agent
+
+# ---- PERSIST the network so a COLD reboot brings it up automatically (this was the missing piece:
+# runtime ipadm worked but the config wasn't guaranteed to survive reboot). ipadm configs persist in
+# /etc/ipadm/ipadm.conf; ensure the services that apply them at boot are enabled. ----
+svcadm enable network/physical:default
+svcadm enable network/ip-interface-management:default
+svcadm enable network/routing-setup:default 2>/dev/null || true
+ipadm create-if vioif0 2>/dev/null || true
+ipadm create-addr -T dhcp vioif0/v4 2>/dev/null || ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+# persist a default route fallback for the static case
+echo 10.0.2.2 > /etc/defaultrouter 2>/dev/null || true
+ipadm show-addr 2>&1 | head
+svcs site/easyvm-agent network/physical:default
+
+# start the agent now (SMF may need a refresh); do NOT rely on a bare background direct-launch — we
+# want the SMF path validated. Refresh+enable, then give it a moment.
+svcadm refresh site/easyvm-agent 2>/dev/null || true
+svcadm enable site/easyvm-agent 2>/dev/null || true
+sleep 5
+svcs -x site/easyvm-agent 2>&1 | head
+echo PHASE2_DONE
+""" % {"hp": http_port, "ap": agent_port}
+
+
+def _serve_http(root: pathlib.Path, port: int) -> None:
+    import http.server
+    import socketserver
+    import threading
+
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(root), **k)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            try:
+                if "setup.sh" in self.path:
+                    (root / ".setup_fetched").write_text("1")
+                if "easyvm-agent" in self.path:
+                    (root / ".agent_fetched").write_text("1")
+            except Exception:  # noqa: BLE001
+                pass
+            return super().do_GET()
+
+    httpd = socketserver.TCPServer(("0.0.0.0", port), H)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    say("serving agent at :%d (guest sees 10.0.2.2:%d)" % (port, port))
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+# ============================================================================================
+# BOOTSTRAP MINIMAL (MVI): build a ~minimal Tribblix by using the already-published Tribblix disk
+# as the WORKER (it boots, autostarts the agent, has zap + repos + network), attach a fresh target
+# disk, and zap-install ONLY core-tribblix + kernel/platform + virtio drivers into a new pool —
+# skipping `base` (which is what makes the ISO install ~518M). This is the "add only what boot
+# needs" (mvix) route and should land far below the base install.
+# ============================================================================================
+
+# minimal package set: core-tribblix (SUNWcs/library/ksh/zfs/boot-loader/net/ssh/wget/zap/svr4)
+# + kernel & platform + just the virtio drivers we need under q35 + real-mode (MVI: panic w/o it)
+# + boot loader. NOTE: core-tribblix already pulls kernel security gss; kernel itself is separate.
+MINIMAL_EXTRA_PKGS = [
+    "TRIBsys-kernel", "TRIBsys-kernel-platform", "TRIBsys-boot-real-mode",
+    "TRIBdrv-i86pc-platform", "TRIBdrv-i86pc-ioat", "TRIBdrv-i86pc-fipe",
+    "TRIBdrv-misc-virtio", "TRIBdrv-storage-blkdev", "TRIBdrv-storage-vioblk",
+    "TRIBdrv-storage-vioscsi", "TRIBdrv-net-vioif", "TRIBdrv-ser-usbser", "TRIBdrv-usb",
+]
+
+
+def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str) -> str:
+    """Runs in the WORKER (the published Tribblix disk). Creates a fresh pool on the target disk,
+    zap-installs core-tribblix + the minimal drivers into it, seeds the agent, and installs a boot
+    loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
+    extras = " ".join(MINIMAL_EXTRA_PKGS)
+    return r"""#!/bin/sh
+set -x
+# the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
+# Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
+TARGET=$(basename "{tdev}" 2>/dev/null | sed 's/s2$//')
+[ -z "$TARGET" ] && TARGET="{tdev}"
+TARGET=$(echo "$TARGET" | sed 's#^/dev/[rd]*sk/##')
+echo "TARGET=$TARGET"
+# verify it exists (whole-disk slice 2)
+[ -e /dev/dsk/${TARGET}s2 ] || [ -e /dev/rdsk/${TARGET}s2 ] || echo "WARN target node missing, will try anyway"
+
+zpool create -f -O compression=lz4 -o failmode=continue rpool2 ${TARGET}
+zfs create -o mountpoint=legacy rpool2/ROOT
+zfs create -o mountpoint=/a rpool2/ROOT/tribblix
+zpool set bootfs=rpool2/ROOT/tribblix rpool2
+mkdir -p /a/var/sadm/pkg /a/export
+zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
+
+echo "== installing core-tribblix =="
+/usr/lib/zap/install-overlay -R /a core-tribblix 2>&1 | tail -8
+echo "== installing minimal kernel/drivers =="
+/usr/lib/zap/install-pkg -R /a %(extras)s 2>&1 | tail -8
+
+echo "== installed pkg count =="; ls /a/var/sadm/pkg 2>/dev/null | wc -l
+echo "== /a size =="; du -sh /a 2>/dev/null
+
+# extra dirs the boot needs (mirror live_install)
+cd /a
+ln -s ./usr/bin . 2>/dev/null
+mkdir -m 1777 tmp 2>/dev/null
+mkdir -p system/contract system/object system/boot proc mnt dev devices/pseudo 2>/dev/null
+mkdir -p dev/fd dev/rmt dev/swap dev/dsk dev/rdsk dev/net dev/ipnet dev/pts dev/term 2>/dev/null
+chgrp -R sys dev devices mnt 2>/dev/null
+chmod 555 system system/* proc 2>/dev/null
+
+# SMF seed repo (so first boot configures services)
+mkdir -p /a/etc/svc
+/usr/bin/rm -f /a/etc/svc/repository.db
+cp -p /lib/svc/seed/global.db /a/etc/svc/repository.db 2>/dev/null || true
+
+# agent binary + SMF manifest
+mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/lib/svc/manifest/site
+/usr/bin/curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent || /usr/bin/wget http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent
+chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+cat > /a/opt/easyfsmod/bin/agent-up.sh <<'SH'
+#!/sbin/sh
+# Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
+# is unreliable, so we do it explicitly here; then exec the agent on the v2 reverse channel.
+/sbin/ifconfig vioif0 plumb 2>/dev/null || true
+/sbin/ipadm create-if vioif0 2>/dev/null || true
+/sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+/sbin/route add default 10.0.2.2 2>/dev/null || true
+exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+SH
+chmod 755 /a/opt/easyfsmod/bin/agent-up.sh
+cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<service_bundle type="manifest" name="easyvm-agent">
+  <service name="site/easyvm-agent" type="service" version="1">
+    <create_default_instance enabled="true"/>
+    <single_instance/>
+    <dependency name="network" grouping="optional_all" restart_on="none" type="service">
+      <service_fmri value="svc:/network/physical:default"/>
+    </dependency>
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/agent-up.sh" timeout_seconds="180">
+      <method_context><method_credential user="root"/></method_context>
+    </exec_method>
+    <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
+    <property_group name="restarter" type="framework">
+      <propval name="duration" type="astring" value="contract"/>
+    </property_group>
+  </service>
+</service_bundle>
+XML
+
+# persistent network so cold boot autostarts the agent
+echo dhcp > /a/etc/hostname.vioif0 2>/dev/null || true
+echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
+
+# configure devices + boot loader
+/a/usr/sbin/devfsadm -r /a 2>&1 | tail -3
+touch /a/reconfigure
+/usr/bin/rm -f /a/etc/svc/profile/generic.xml
+ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
+mkdir -p /a/boot
+/usr/bin/cat > /a/boot/menu.lst <<EOF
+title FileOS Tribblix
+bootfs rpool2/ROOT/tribblix
+EOF
+/sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
+sync
+echo BOOTSTRAP_DONE
+""" % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev}
+
+
+class _QMP:
+    """Minimal QMP client for runtime USB hotplug (attach a target disk after the worker booted, so the
+    worker's root stays on its own virtio disk and init does not crash-loop)."""
+    def __init__(self, path: pathlib.Path):
+        import json, socket as _socket, time as _t
+        self._json = json
+        for _ in range(120):
+            if path.exists():
+                try:
+                    self.s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                    self.s.connect(str(path)); break
+                except OSError:
+                    pass
+            _t.sleep(0.5)
+        else:
+            raise SystemExit("tribblix: qmp socket never appeared")
+        self.f = self.s.makefile("rwb")
+        self._json.loads(self.f.readline())          # greeting
+        self.send({"execute": "qmp_capabilities"})
+
+    def send(self, obj):
+        self.f.write((self._json.dumps(obj) + "\n").encode()); self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise RuntimeError("qmp closed")
+            msg = self._json.loads(line)
+            if "event" in msg and "return" not in msg and "error" not in msg:
+                continue
+            if "error" in msg:
+                raise RuntimeError("qmp: %s" % msg["error"])
+            return msg.get("return")
+
+    def cmd(self, execute, **args):
+        return self.send({"execute": execute, "arguments": args} if args else {"execute": execute})
+
+    def hotplug_usb_storage(self, path, node="hpt", dev="usb-hpt"):
+        self.cmd("blockdev-add", **{"driver": "file", "node-name": node, "filename": str(path)})
+        self.cmd("device_add", **{"driver": "usb-storage", "bus": "xhci.0", "drive": node, "id": dev})
+        return dev
+
+
+def build_minimal(work: pathlib.Path) -> pathlib.Path:
+    """Bootstrap a minimal Tribblix onto a fresh disk using the published Tribblix disk as the worker.
+    Requires EASYFSMOD_TRIBBLIX_WORKER (path to a bootable Tribblix raw with an autostarting agent)."""
+    from ..agent import ReverseAgentServer
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    worker = os.environ.get("EASYFSMOD_TRIBBLIX_WORKER")
+    if not worker or not pathlib.Path(worker).exists():
+        raise SystemExit("tribblix: set EASYFSMOD_TRIBBLIX_WORKER to a bootable Tribblix raw")
+    agent = fetch(AGENT_URL, work / "easyvm-agent")
+    http_port = _free_port()
+    httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, httpdir / "easyvm-agent")
+    _serve_http(httpdir, http_port)
+
+    target = work / "tribblix-min.raw"
+    if not target.exists():
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
+
     # Use Editor(hotplug=True) — the EXACT path that is 5/5 green for OmniOS/illumos hotplug: the
-    # worker boots on q35 + qemu-xhci and its own disk, and the target is hot-added as usb-storage.
+    # worker boots on q35 + qemu-xhci with its own disk; the target is hot-added as usb-storage.
     from .. import Editor
     os.environ["EASYFSMOD_AGENT_TIMEOUT"] = os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "720")
     with Editor(work, fs="illumos-zfs", appliance_disk=worker, hotplug=True) as ed:
