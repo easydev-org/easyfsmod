@@ -424,8 +424,9 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         finally:
             log3.close()
     finally:
-        try: reverse.close()
-        except Exception: pass
+        if reverse is not None:
+            try: reverse.close()
+            except Exception: pass
 
     # The target is an 8G raw that qemu wrote densely (mostly zero blocks in the sparse tail). Punch
     # the all-zero blocks back into holes before compressing — the difference between a ~590M image
@@ -730,18 +731,19 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
+    reverse = None
     target = work / "tribblix-min.raw"
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
-    from ..agent import ReverseAgentServer
-    reverse = ReverseAgentServer(AGENT_PORT).start()
     try:
         # boot the worker appliance; attach the target as the second virtio disk; run bootstrap.
+        # NOTE: no ReverseAgentServer here — the Editor appliance channel already uses AGENT_PORT for
+        # the worker's agent. We start our own server only in phase 3 (after the worker is gone).
         with Editor(work, fs="illumos-zfs", appliance_disk=worker) as ed:
             ed.open(target)
             say("worker up; running minimal bootstrap (core + drivers + agent) ...")
-            script = _minimal_bootstrap_script(AGENT_PORT, _free_port())
+            script = _minimal_bootstrap_script(AGENT_PORT, http_port)
             # write the script to the httpdir served to the worker and run it there
             (httpdir / "boot.sh").write_text(script)
             code, out = ed.run(
@@ -754,6 +756,8 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
             # NOTE: ed.close detaches/does not poweroff in this mode; we just need the disk written.
         # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
         say("PHASE 3: boot lightweight disk alone, verify agent autostart")
+        from ..agent import ReverseAgentServer
+        reverse = ReverseAgentServer(AGENT_PORT).start()
         proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel="kvm:tcg",
                                 cpu=os.environ.get("EASYFSMOD_CPU", "host"))
         try:
@@ -778,8 +782,9 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         finally:
             log3.close()
     finally:
-        try: reverse.close()
-        except Exception: pass
+        if reverse is not None:
+            try: reverse.close()
+            except Exception: pass
 
     say("punching holes + compressing minimal disk ...")
     subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
