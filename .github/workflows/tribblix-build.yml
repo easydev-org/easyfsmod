@@ -101,7 +101,9 @@ jobs:
           path: |
             img-tribblix/shot_*.jpg
             img-tribblix/shot_*.ppm
-            img-tribblix/console.log
+            img-tribblix/console*.log
+            img-tribblix/http/bootlog.txt
+            img-tribblix/http/.setup_fetched
           if-no-files-found: ignore
       - name: 推盘
         if: ${{ inputs.publish }}

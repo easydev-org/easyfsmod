@@ -682,6 +682,7 @@ def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str, src: s
     extras = " ".join(MINIMAL_EXTRA_PKGS)
     return r"""#!/bin/sh
 exec >/tmp/bootlog 2>&1
+trap 'curl -s -X POST --data-binary @/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog >/dev/null 2>&1' EXIT
 set -x
 # the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
@@ -696,20 +697,36 @@ if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
   zpool create -f -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
-  # Only consider disks LARGER than 2 GiB (our target is 8G; the install CD is ~0.4G and the live
-  # ramdisk must never be picked). iostat -En shows <...> size per device.
-  for n in $(ls /dev/dsk 2>/dev/null | sed -n 's/^\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)s2$/\1/p' | sort -u); do
+  # The 8G virtio target is an UNLABELED raw disk: it has NO /dev/dsk/*s2 slice node (a slice node
+  # only appears after a disklabel exists). So enumerate via `format` (which lists unlabeled disks) and
+  # via iostat -En on whole-disk nodes; only consider >2 GiB (skip the ~0.4G install CD and ramdisk).
+  echo "== format disk list =="; format </dev/null 2>/dev/null | grep -E '^[ ]*[0-9]+\.' 
+  CANDS=""
+  # whole-disk names from format: lines like "  0. c1t0d0 <Virtio-Block ...>"
+  for n in $(format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
-    szr=$(iostat -En "/dev/dsk/${n}s2" 2>/dev/null | grep -oE 'Size: <[0-9]+' | grep -oE '[0-9]+' | head -1)
-    # iostat Size is in bytes; require > 2GiB (2147483648)
+    CANDS="$CANDS $n"
+  done
+  # also any cXtYdZ that has an s0/s2 node
+  for nm in $(ls /dev/dsk 2>/dev/null); do
+    case "$nm" in *s2) b=$(echo "$nm" | sed 's/s2$//'); CANDS="$CANDS $b";; esac
+  done
+  CANDS=$(echo "$CANDS" | tr ' ' '\n' | sort -u)
+  for n in $CANDS; do
+    case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
+    szr=$(iostat -En "/dev/dsk/${n}s2" "/dev/rdsk/${n}s2" 2>/dev/null | grep -oE 'Size: <[0-9]+' | grep -oE '[0-9]+' | head -1)
     echo "cand $n sizeraw=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
       if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
-    elif [ -z "$szr" ]; then
-      # iostat gave nothing; fall back to try (but skip obvious CD by name c1t0d0 if it is the cd)
-      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
   done
+  # last resort: try each candidate blindly (zpool create on CD/ramdisk fails harmlessly)
+  if [ -z "$made" ]; then
+    for n in $CANDS; do
+      case "$ROOT" in *"$n"*) continue;; esac
+      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
+    done
+  fi
 fi
 echo "TARGET=$TARGET made=$made"
 [ -z "$made" ] && { echo NO_TARGET; exit 1; }
@@ -799,8 +816,6 @@ EOF
 /sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
 sync
 echo BOOTSTRAP_DONE
-# report the transcript to the host so disk-selection + install errors are visible
-curl -s -X POST --data-binary @/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog 2>/dev/null || true
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
        "srcflag": ("-s %s " % src) if src else ""}
 
