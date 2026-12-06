@@ -730,15 +730,16 @@ else
     /Size:/ { if (dev != "") { s=$0; sub(/.*</,"",s); sub(/[^0-9].*/,"",s); if (s+0 > 0) print dev, s; dev="" } }
   ')
   echo "== candidates from iostat =="; printf '%%s\n' "$CANDS"
-  for pair in $CANDS; do
-    n=$(echo "$pair" | awk '{print $1}'); szr=$(echo "$pair" | awk '{print $2}')
+  printf '%%s\n' "$CANDS" > /tmp/cands.txt
+  while read -r n szr rest; do
+    [ -z "$n" ] && continue
     case "$n" in *s[0-9]*) n=$(echo "$n" | sed 's/s[0-9]*$//');; esac
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
     echo "cand $n size=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
       if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
-  done
+  done < /tmp/cands.txt
   # fallback: `format` for disks iostat might miss; use capacity from the "<...>" description
   if [ -z "$made" ]; then
     for n in $(/usr/sbin/format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
