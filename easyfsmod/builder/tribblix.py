@@ -222,7 +222,7 @@ def _drive_to_live_root(work, con) -> None:
     con.dbgshot(work, "03_login")
 
 
-def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu):
+def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target)."""
     mon_path = work / "mon.sock"; ser_path = work / "ser.sock"
     for pth in (mon_path, ser_path):
@@ -239,7 +239,13 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu):
            "-vga", "std", "-usb", "-device", "usb-kbd",
            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
            "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars]
-    if boot_from_disk:
+    if worker is not None:
+        # worker boots (bootindex 0); target is a second virtio disk for it to install onto.
+        cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
+                "-device", "virtio-blk-pci,drive=wk,bootindex=0",
+                "-drive", "file=%s,if=none,format=raw,id=hd" % target,
+                "-device", "virtio-blk-pci,drive=hd"]
+    elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
     else:
@@ -251,7 +257,7 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu):
             "-serial", "unix:%s,server=on,wait=off" % ser_path,
             "-monitor", "unix:%s,server=on,wait=off" % mon_path,
             "-display", "none", "-no-reboot"]
-    log = open(work / ("console_%s.log" % ("boot" if boot_from_disk else "inst")), "wb")
+    log = open(work / ("console_%s.log" % ("worker" if worker else ("boot" if boot_from_disk else "inst"))), "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     con = _Console(mon_path, ser_path); con.connect(); con.log = log
     return proc, con, log
@@ -719,7 +725,7 @@ echo BOOTSTRAP_DONE
 def build_minimal(work: pathlib.Path) -> pathlib.Path:
     """Bootstrap a minimal Tribblix onto a fresh disk using the published Tribblix disk as the worker.
     Requires EASYFSMOD_TRIBBLIX_WORKER (path to a bootable Tribblix raw with an autostarting agent)."""
-    from .. import Editor
+    from ..agent import ReverseAgentServer
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
     worker = os.environ.get("EASYFSMOD_TRIBBLIX_WORKER")
@@ -736,27 +742,48 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
+    # Our own reverse server for the WORKER's agent (the worker bakes -connect 10.0.2.2:47590).
+    reverse = ReverseAgentServer(AGENT_PORT).start()
     try:
-        # boot the worker appliance; attach the target as the second virtio disk; run bootstrap.
-        # NOTE: no ReverseAgentServer here — the Editor appliance channel already uses AGENT_PORT for
-        # the worker's agent. We start our own server only in phase 3 (after the worker is gone).
-        with Editor(work, fs="illumos-zfs", appliance_disk=worker) as ed:
-            ed.open(target, format="raw")
-            say("worker up; running minimal bootstrap (core + drivers + agent) ...")
+        # boot worker (its disk) + target (second disk); worker's agent dials our reverse server.
+        say("booting worker + target ...")
+        proc, con, logw = _qemu(work, None, target, boot_from_disk=False, accel="kvm:tcg",
+                                cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
+        try:
+            say("waiting for worker agent (up to 600s) ...")
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix-min: worker qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    break
+                con.pump(5)
+            else:
+                raise SystemExit("tribblix-min: worker agent never answered within 600s")
+            ag = reverse.agent()
             script = _minimal_bootstrap_script(AGENT_PORT, http_port)
-            # write the script to the httpdir served to the worker and run it there
             (httpdir / "boot.sh").write_text(script)
-            # sanity: does the worker agent exec at all?
-            c0, o0 = ed.run("echo WORKER_ALIVE", timeout=60)
-            print("worker sanity: rc=%d out=%r" % (c0, o0[:200]), flush=True)
-            # fetch boot.sh then run it (separate simple commands)
-            c1, o1 = ed.run("cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh" % http_port,
-                            timeout=120)
-            print("fetch boot.sh: rc=%d out=%r" % (c1, o1[-400:]), flush=True)
-            code, out = ed.run("sh /tmp/boot.sh", timeout=3600)
-            print("== bootstrap output ==\n" + out[-4000:], flush=True)
+            say("worker up; installing core + drivers + agent into /a ...")
+            c0, o0 = ag.exec("echo WORKER_ALIVE", timeout=60)
+            print("worker sanity: rc=%d out=%r" % (c0, o0[:120]), flush=True)
+            code, out = ag.exec(
+                "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
+                timeout=3600)
+            print("== bootstrap output ==\n" + out[-5000:], flush=True)
             print("rc=%d" % code, flush=True)
-            # NOTE: ed.close detaches/does not poweroff in this mode; we just need the disk written.
+            # cleanly stop the worker before phase 3
+            try: ag.shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate(); proc.wait(timeout=30)
+        finally:
+            logw.close(); 
+            try: con.mon.close()
+            except Exception: pass
+            try: reverse.close()
+            except Exception: pass
+            reverse = None
         # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
         say("PHASE 3: boot lightweight disk alone, verify agent autostart")
         from ..agent import ReverseAgentServer
