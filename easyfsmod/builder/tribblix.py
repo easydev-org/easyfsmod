@@ -459,9 +459,11 @@ echo "TARGET=$TARGET BEST=$BEST"
 [ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
 
 cd /root
-# Default invocation (known-good). Passing -s in any form (`-s ""`, `-s 64m`, `-s64m`) makes this
-# live_install's getopts path bail without installing, so we keep the plain form. The default 2g swap
-# zvol is the main laid-down bloat; removing it safely needs a different mechanism (TODO).
+# The default 2g swap zvol is the main laid-down bloat (zstd can't shrink ZFS-committed blocks).
+# Passing -s in any form makes live_install's getopts bail, so instead EDIT the script's default
+# SWAPSIZE to a tiny value, then run the plain known-good invocation. (Backup in case sed misses.)
+sed -i 's/^SWAPSIZE="2g"/SWAPSIZE="64m"/' live_install.sh
+grep '^SWAPSIZE=' live_install.sh
 ./live_install.sh -G "$TARGET" > /tmp/setup.log 2>&1
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
