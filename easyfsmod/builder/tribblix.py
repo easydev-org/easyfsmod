@@ -244,7 +244,7 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
         # the target can be HOT-ADDED as usb-storage after boot (attaching it at boot crash-loops init).
         cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
                 "-device", "virtio-blk-pci,drive=wk,bootindex=0",
-                "-device", "qemu-xhci,id=xhci"]
+                "-usb", "-device", "qemu-xhci,id=xhci"]
     elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
