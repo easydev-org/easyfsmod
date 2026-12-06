@@ -245,8 +245,12 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
         # boot the worker ALONE with NO usb/xhci (probe-proven stable); xhci is added at RUNTIME via
         # QMP after boot, because putting qemu-xhci on the boot command line makes Tribblix's init
         # crash-loop (signal 9). OmniOS tolerates boot-time xhci; Tribblix does not.
+        # Worker boots alone with an EMPTY PCIe root port reserved for a later xhci hotplug. Adding
+        # qemu-xhci on the boot cmdline crashes Tribblix init (signal 9); the root port itself is inert,
+        # and we hot-add xhci onto it after boot.
         cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
-                "-device", "virtio-blk-pci,drive=wk,bootindex=0"]
+                "-device", "virtio-blk-pci,drive=wk,bootindex=0",
+                "-device", "pcie-root-port,id=rp1,chassis=1,slot=1"]
     elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
@@ -826,7 +830,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
             ag = reverse.agent()
             say("worker up; adding xhci + usb-storage at runtime via QMP ...")
             qmp = _QMP(work / "qmp.sock")
-            qmp.cmd("device_add", **{"driver": "qemu-xhci", "id": "xhci"})
+            qmp.cmd("device_add", **{"driver": "qemu-xhci", "id": "xhci", "bus": "rp1"})
             import time as _t; _t.sleep(2)
             target_str = str(target)
             qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": target_str})
