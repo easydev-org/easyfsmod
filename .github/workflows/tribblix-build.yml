@@ -50,7 +50,7 @@ jobs:
           echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
           if [ "${{ inputs.debug }}" = "true" ]; then echo "EASYFSMOD_DEBUG=1" >> "$GITHUB_ENV"; fi
       - name: 拉 worker 盘（自举最小化时需已发布 Tribblix 盘）
-        if: ${{ inputs.minimal }}
+        if: ${{ false }}
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
@@ -83,7 +83,7 @@ jobs:
           from easyfsmod.builder import tribblix
           w = pathlib.Path(os.environ["EASYVM_WORK"])
           if os.environ.get("EASYFSMOD_TRIBBLIX_MINIMAL"):
-              tribblix.build_minimal(w)
+              tribblix.build_appliance(w, minimal=True)
           else:
               tribblix.build_appliance(w)
           PY
@@ -118,7 +118,7 @@ jobs:
           reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           import os as _os
           if _os.environ.get("TRIBBLIX_MIN_PUSH") == "1":
-              tag, f = "easyfsmod-tribblix-min", w/"tribblix-min.raw.zst"
+              tag, f = "easyfsmod-tribblix-min", w/"tribblix.raw.zst"
           else:
               tag, f = "easyfsmod-tribblix-disk", w/"tribblix.raw.zst"
           asyncio.run(push_many(reg, [(tag, f)]))

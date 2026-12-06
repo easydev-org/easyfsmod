@@ -285,7 +285,7 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     return proc, con, log
 
 
-def build_appliance(work: pathlib.Path) -> pathlib.Path:
+def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
     iso_meta = {
@@ -321,7 +321,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             # Serve a setup.sh that does the whole install+seed inside the guest (disk detection,
             # live_install, agent install, rc.local). We just type one short command — robust against
             # sendkey char mangling and lets us keep the logic in a real file.
-            setup = _setup_script(http_port, AGENT_PORT)
+            if minimal:
+                # MINIMAL: install core-tribblix + drivers ONLY (no base) from the live ISO's LOCAL
+                # package dir (/.cdrom/pkgs) — the live env is a full Tribblix with zap, so this is the
+                # reliable, fast path to a <100MiB system. Runs in the live ramdisk root.
+                setup = _minimal_bootstrap_script(AGENT_PORT, http_port, "", src="/.cdrom/pkgs")
+            else:
+                setup = _setup_script(http_port, AGENT_PORT)
             (httpdir / "setup.sh").write_text(setup)
             (httpdir / "setup.sh").chmod(0o644)
             (httpdir / "phase2.sh").write_text(_phase2_script(http_port, AGENT_PORT))
@@ -658,7 +664,7 @@ MINIMAL_EXTRA_PKGS = [
 ]
 
 
-def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str) -> str:
+def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str, src: str = "") -> str:
     """Runs in the WORKER (the published Tribblix disk). Creates a fresh pool on the target disk,
     zap-installs core-tribblix + the minimal drivers into it, seeds the agent, and installs a boot
     loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
@@ -695,9 +701,9 @@ mkdir -p /a/var/sadm/pkg /a/export
 zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
 
 echo "== installing core-tribblix =="
-/usr/lib/zap/install-overlay -R /a core-tribblix 2>&1 | tail -8
+/usr/lib/zap/install-overlay %(srcflag)s-R /a core-tribblix 2>&1 | tail -8
 echo "== installing minimal kernel/drivers =="
-/usr/lib/zap/install-pkg -R /a %(extras)s 2>&1 | tail -8
+/usr/lib/zap/install-pkg %(srcflag)s-R /a %(extras)s 2>&1 | tail -8
 
 echo "== installed pkg count =="; ls /a/var/sadm/pkg 2>/dev/null | wc -l
 echo "== /a size =="; du -sh /a 2>/dev/null
@@ -772,7 +778,8 @@ EOF
 /sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
 sync
 echo BOOTSTRAP_DONE
-""" % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev}
+""" % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
+       "srcflag": ("-s %s " % src) if src else ""}
 
 
 class _QMP:
@@ -948,10 +955,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="tribblix.py")
     ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
     ap.add_argument("--minimal", action="store_true",
-                    help="bootstrap a minimal image from a worker Tribblix disk (needs EASYFSMOD_TRIBBLIX_WORKER)")
+                    help="install core-tribblix+drivers only (<100MiB) in the live ISO env (no base)")
+    ap.add_argument("--bootstrap-worker", action="store_true",
+                    help="(legacy) bootstrap minimal from a worker disk; needs EASYFSMOD_TRIBBLIX_WORKER")
     a = ap.parse_args()
-    if a.minimal:
+    if a.bootstrap_worker:
         build_minimal(pathlib.Path(a.work))
+    elif a.minimal:
+        build_appliance(pathlib.Path(a.work), minimal=True)
     else:
         build_appliance(pathlib.Path(a.work))
     return 0
