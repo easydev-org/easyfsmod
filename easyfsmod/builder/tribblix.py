@@ -524,6 +524,18 @@ curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o easyvm-agent || wget http://10
 mv -f easyvm-agent /opt/easyfsmod/bin/easyvm-agent
 chmod 755 /opt/easyfsmod/bin/easyvm-agent
 ls -l /opt/easyfsmod/bin/easyvm-agent
+cat > /opt/easyfsmod/bin/agent-up.sh <<'SH'
+#!/sbin/sh
+# Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
+# is unreliable, so we do it explicitly here; then exec the agent on the v2 reverse channel.
+/sbin/ifconfig vioif0 plumb 2>/dev/null || true
+/sbin/ipadm create-if vioif0 2>/dev/null || true
+/sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+/sbin/route add default 10.0.2.2 2>/dev/null || true
+exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+SH
+chmod 755 /opt/easyfsmod/bin/agent-up.sh
+
 # SMF manifest -> import now (real root) and enable
 mkdir -p /lib/svc/manifest/site
 cat > /lib/svc/manifest/site/easyvm-agent.xml <<'XML'
@@ -533,10 +545,10 @@ cat > /lib/svc/manifest/site/easyvm-agent.xml <<'XML'
   <service name="site/easyvm-agent" type="service" version="1">
     <create_default_instance enabled="true"/>
     <single_instance/>
-    <dependency name="network" grouping="require_all" restart_on="error" type="service">
-      <service_fmri value="svc:/milestone/network:default"/>
+    <dependency name="network" grouping="optional_all" restart_on="none" type="service">
+      <service_fmri value="svc:/network/physical:default"/>
     </dependency>
-    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d" timeout_seconds="60">
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/agent-up.sh" timeout_seconds="180">
       <method_context><method_credential user="root"/></method_context>
     </exec_method>
     <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
@@ -675,6 +687,17 @@ cp -p /lib/svc/seed/global.db /a/etc/svc/repository.db 2>/dev/null || true
 mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/lib/svc/manifest/site
 /usr/bin/curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent || /usr/bin/wget http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent
 chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+cat > /a/opt/easyfsmod/bin/agent-up.sh <<'SH'
+#!/sbin/sh
+# Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
+# is unreliable, so we do it explicitly here; then exec the agent on the v2 reverse channel.
+/sbin/ifconfig vioif0 plumb 2>/dev/null || true
+/sbin/ipadm create-if vioif0 2>/dev/null || true
+/sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+/sbin/route add default 10.0.2.2 2>/dev/null || true
+exec /opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d
+SH
+chmod 755 /a/opt/easyfsmod/bin/agent-up.sh
 cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
 <?xml version="1.0"?>
 <!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
@@ -682,10 +705,10 @@ cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
   <service name="site/easyvm-agent" type="service" version="1">
     <create_default_instance enabled="true"/>
     <single_instance/>
-    <dependency name="network" grouping="require_all" restart_on="error" type="service">
-      <service_fmri value="svc:/milestone/network:default"/>
+    <dependency name="network" grouping="optional_all" restart_on="none" type="service">
+      <service_fmri value="svc:/network/physical:default"/>
     </dependency>
-    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d" timeout_seconds="60">
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/agent-up.sh" timeout_seconds="180">
       <method_context><method_credential user="root"/></method_context>
     </exec_method>
     <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
