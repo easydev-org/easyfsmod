@@ -459,9 +459,10 @@ echo "TARGET=$TARGET BEST=$BEST"
 [ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
 
 cd /root
-# Small swap (64m). NOTE: `-s 64m` (space) broke the getopts path; `-s64m` (attached) is the ksh
-# getopts-friendly form. The default 2g swap zvol is the main laid-down bloat we are removing.
-./live_install.sh -G "$TARGET" -s64m > /tmp/setup.log 2>&1
+# Default invocation (known-good). Passing -s in any form (`-s ""`, `-s 64m`, `-s64m`) makes this
+# live_install's getopts path bail without installing, so we keep the plain form. The default 2g swap
+# zvol is the main laid-down bloat; removing it safely needs a different mechanism (TODO).
+./live_install.sh -G "$TARGET" > /tmp/setup.log 2>&1
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
 
