@@ -251,6 +251,7 @@ class ReverseAgentServer:
         self.token = token
         self._sock: socket.socket | None = None
         self.conn: socket.socket | None = None
+        self._agent: Agent | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -282,19 +283,23 @@ class ReverseAgentServer:
                 return
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.conn = conn
+            # ONE Agent (one buffered reader) per connection. Creating a fresh Agent per call makes a
+            # second makefile("rb") that does not see bytes the first one already buffered -> frame
+            # desync (protobuf "wire type" errors). Reuse this single agent for healthz AND exec.
+            self._agent = Agent(conn, self.token)
 
     def healthz(self) -> bool:
-        if self.conn is None:
+        if self.conn is None or self._agent is None:
             return False
         try:
-            return Agent(self.conn, self.token).healthz()
+            return self._agent.healthz()
         except Exception:  # noqa: BLE001
             return False
 
     def agent(self) -> Agent:
-        if self.conn is None:
+        if self._agent is None:
             raise AgentError("the guest agent has not connected to 127.0.0.1:%d yet" % self.port)
-        return Agent(self.conn, self.token)
+        return self._agent
 
     def close(self) -> None:
         self._stop.set()
