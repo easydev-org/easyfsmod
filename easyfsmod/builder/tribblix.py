@@ -625,6 +625,11 @@ def _serve_http(root: pathlib.Path, port: int) -> None:
 
         def do_GET(self):
             try:
+                with open(root / ".reqlog", "a") as _f:
+                    _f.write(self.path + "\n")
+                if self.path.startswith("/diag/"):
+                    self.send_response(200); self.end_headers()
+                    self.wfile.write(b"ok"); return
                 if "setup.sh" in self.path:
                     (root / ".setup_fetched").write_text("1")
                 if "easyvm-agent" in self.path:
@@ -681,8 +686,6 @@ def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str, src: s
     loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
     extras = " ".join(MINIMAL_EXTRA_PKGS)
     return r"""#!/bin/sh
-exec >/tmp/bootlog 2>&1
-trap 'curl -s -X POST --data-binary @/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog >/dev/null 2>&1' EXIT
 set -x
 # the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
@@ -698,31 +701,36 @@ if [ -n "$TARGET" ]; then
   zpool create -f -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
   # The 8G virtio target is an UNLABELED raw disk: it has NO /dev/dsk/*s2 slice node (a slice node
-  # only appears after a disklabel exists). So enumerate via `format` (which lists unlabeled disks) and
-  # via iostat -En on whole-disk nodes; only consider >2 GiB (skip the ~0.4G install CD and ramdisk).
-  echo "== format disk list =="; format </dev/null 2>/dev/null | grep -E '^[ ]*[0-9]+\.' 
-  CANDS=""
-  # whole-disk names from format: lines like "  0. c1t0d0 <Virtio-Block ...>"
-  for n in $(format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
+  # only appears after a disklabel exists). `iostat -En` enumerates WHOLE disks (cXtYdZ) regardless of
+  # labels and reports an exact Size in bytes, so it is the reliable source. Pick the largest whole
+  # disk > 2 GiB that is NOT the running root and NOT the ~0.4G install CD.
+  IO=$(iostat -En 2>/dev/null)
+  # report the raw scan to the host over the (proven-working) HTTP channel as a file upload.
+  printf '%%s\n' "$IO" > /tmp/iostat.txt 2>/dev/null
+  { curl -s -X POST --data-binary @/tmp/iostat.txt "http://10.0.2.2:%(hp)d/diag-io" >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/iostat.txt "http://10.0.2.2:%(hp)d/diag-io" 2>/dev/null; } || true
+  ls -l /dev/dsk > /tmp/lsdsk.txt 2>/dev/null
+  { curl -s -X POST --data-binary @/tmp/lsdsk.txt "http://10.0.2.2:%(hp)d/diag-dsk" >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/lsdsk.txt "http://10.0.2.2:%(hp)d/diag-dsk" 2>/dev/null; } || true
+  echo "== iostat -En =="; printf '%%s\n' "$IO"
+  # Build "name size" pairs: each device block has a path line then a "Size: <N bytes>" line.
+  CANDS=$(printf '%%s\n' "$IO" | awk '
+    { d=$1; sub(/.*\//,"",d); if (d ~ /^c[0-9]+t[0-9]+d[0-9]+$/) dev=d }
+    /Size:/ { if (dev != "") { s=$0; sub(/.*</,"",s); sub(/[^0-9].*/,"",s); if (s+0 > 0) print dev, s; dev="" } }
+  ')
+  echo "== candidates =="; printf '%%s\n' "$CANDS"
+  for pair in $CANDS; do
+    n=$(echo "$pair" | awk '{print $1}'); szr=$(echo "$pair" | awk '{print $2}')
+    case "$n" in *s[0-9]*) n=$(echo "$n" | sed 's/s[0-9]*$//');; esac
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
-    CANDS="$CANDS $n"
-  done
-  # also any cXtYdZ that has an s0/s2 node
-  for nm in $(ls /dev/dsk 2>/dev/null); do
-    case "$nm" in *s2) b=$(echo "$nm" | sed 's/s2$//'); CANDS="$CANDS $b";; esac
-  done
-  CANDS=$(echo "$CANDS" | tr ' ' '\n' | sort -u)
-  for n in $CANDS; do
-    case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
-    szr=$(iostat -En "/dev/dsk/${n}s2" "/dev/rdsk/${n}s2" 2>/dev/null | grep -oE 'Size: <[0-9]+' | grep -oE '[0-9]+' | head -1)
-    echo "cand $n sizeraw=$szr"
+    echo "cand $n size=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
       if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
   done
   # last resort: try each candidate blindly (zpool create on CD/ramdisk fails harmlessly)
   if [ -z "$made" ]; then
-    for n in $CANDS; do
+    for pair in $CANDS; do
+      n=$(echo "$pair" | awk '{print $1}')
+      case "$n" in *s[0-9]*) n=$(echo "$n" | sed 's/s[0-9]*$//');; esac
       case "$ROOT" in *"$n"*) continue;; esac
       if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
     done

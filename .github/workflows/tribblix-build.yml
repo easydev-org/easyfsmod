@@ -103,6 +103,9 @@ jobs:
             img-tribblix/shot_*.ppm
             img-tribblix/console*.log
             img-tribblix/http/bootlog.txt
+            img-tribblix/http/.reqlog
+            img-tribblix/http/diag-io.txt
+            img-tribblix/http/diag-dsk.txt
             img-tribblix/http/.setup_fetched
           if-no-files-found: ignore
       - name: 推盘
