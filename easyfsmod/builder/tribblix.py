@@ -222,8 +222,22 @@ def _drive_to_live_root(work, con) -> None:
     con.dbgshot(work, "03_login")
 
 
+def _require_kvm(accel: str) -> None:
+    """NEVER fall back to TCG. If accel includes kvm, /dev/kvm MUST exist and be usable or we abort."""
+    if "kvm" in accel:
+        kvm = "/dev/kvm"
+        import os as _os
+        if not _os.path.exists(kvm):
+            raise SystemExit("tribblix: accel=%r but %s missing — refusing to run on TCG (slow/broken)"
+                             % (accel, kvm))
+        if not _os.access(kvm, _os.R_OK | _os.W_OK):
+            raise SystemExit("tribblix: accel=%r but %s not accessible to uid %d; chmod it or run as root"
+                             % (accel, kvm, _os.getuid()))
+
+
 def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target)."""
+    _require_kvm(accel)
     mon_path = work / "mon.sock"; ser_path = work / "ser.sock"
     for pth in (mon_path, ser_path):
         try: pth.unlink()
@@ -293,10 +307,10 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
-    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
-    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     cpu = os.environ.get("EASYFSMOD_CPU", "host")
 
     try:
@@ -819,7 +833,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     # Drive the WORKER over its serial console (sendkey) — proven to reach a root shell on this disk.
     # No dependency on the worker's baked-agent protocol (which differs in op support). QMP is used only
     # to hot-plug the target disk. This mirrors the ISO-driven approach that already works.
-    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     say("booting worker alone (serial console + QMP) ...")
     proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel=_accel,
                             cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
@@ -873,7 +887,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
 
     # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
     say("PHASE 3: boot lightweight disk alone, verify agent autostart")
-    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
     proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel=_accel,

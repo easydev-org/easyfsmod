@@ -308,7 +308,7 @@ def _install(work: pathlib.Path, img: pathlib.Path, target: pathlib.Path) -> Non
         serial.unlink()
     except FileNotFoundError:
         pass
-    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=%s,vmport=off" % accel,

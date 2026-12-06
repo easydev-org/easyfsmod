@@ -247,7 +247,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     # diagnostic there - that is the separate httpd above, unchanged.
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
-    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+    accel = os.environ.get("EASYFSMOD_ACCEL", "kvm")
     cmd = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=%s,vmport=off" % accel,

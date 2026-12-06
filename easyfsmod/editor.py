@@ -342,20 +342,20 @@ class Editor:
             # (openbsd/illumos) keep their own bootloader (boot_mode="firmware"); direct-boot ones
             # (debian/alpine) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs) — the
             # machine is q35 for all, since the xHCI controller is a PCI device.
-            machine = "q35,accel=kvm:tcg,vmport=off"
+            machine = "q35,accel=kvm,vmport=off"
             if self._appliance_name in ("openbsd", "illumos", "omnios"):
                 boot_mode = "firmware"
         elif self._appliance_name in ("openbsd", "illumos", "omnios"):
             # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
-            machine = "q35,accel=kvm:tcg,vmport=off"
+            machine = "q35,accel=kvm,vmport=off"
         elif self._appliance_name == "macos":
             # APFS: 最小 macOS Recovery 启动盘（q35 + OpenCore + OVMF + AppleSMC）。
             boot_mode = "macos"
-            machine = "q35,accel=kvm:tcg,vmport=off"
+            machine = "q35,accel=kvm,vmport=off"
         elif self._appliance_name in ("freebsd", "netbsd"):
             # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）。
-            machine = "microvm,accel=kvm:tcg,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
+            machine = "microvm,accel=kvm,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
         # macOS 的 bootstrap 脚本：写到 work 里，launch 的 HTTP server 会 serve 它。
         macos_bootstrap = None
         if boot_mode == "macos":

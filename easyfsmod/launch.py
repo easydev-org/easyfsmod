@@ -22,7 +22,7 @@ import socket
 import subprocess
 import time
 
-MACHINE = "microvm,accel=kvm:tcg,acpi=on,pic=on,rtc=on,pcie=off,graphics=off"
+MACHINE = "microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off"
 AGENT_GUEST_PORT = 47590
 
 
@@ -86,16 +86,16 @@ class Appliance:
         self._agent_kind = None
 
     def _machine(self) -> str:
-        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
+        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm")
         m = self.machine
         if self.hotplug_usb and m == MACHINE:
             # USB hotplug needs a PCI bus (qemu-xhci is a PCI device); microvm has none. Default to q35.
-            m = "q35,accel=kvm:tcg,vmport=off"
-        return m.replace("accel=kvm:tcg", "accel=" + accel)
+            m = "q35,accel=kvm,vmport=off"
+        return m.replace("accel=kvm", "accel=" + accel)
 
     def _cpu(self) -> str:
         # `-cpu max` under KVM often fails (KVM wants `host` or a named model), and with
-        # `accel=kvm:tcg` that failure is SILENT: qemu falls back to TCG and the guest boots at
+        # `accel=kvm` that failure is SILENT: qemu falls back to TCG and the guest boots at
         # ~5.75 MHz software-emulated speed. MEASURED in CI - FreeBSD then could not finish booting
         # inside the 360s agent timeout, because the kernel is a WITNESS/INVARIANTS debug build.
         # Default to `host` (valid under KVM, ignored by TCG), overridable via EASYFSMOD_CPU.
@@ -103,20 +103,18 @@ class Appliance:
 
     def _check_accel(self) -> None:
         """Fail LOUDLY when KVM is asked for but not usable, instead of silently emulating on TCG."""
-        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
-        if "kvm" not in accel or "tcg" in accel:
-            return  # a fallback is explicitly allowed
+        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL", "kvm")
+        if "kvm" not in accel:
+            return  # pure tcg explicitly requested (rare); kvm request below is enforced
         kvm = "/dev/kvm"
         if not os.path.exists(kvm):
             raise SystemExit(
-                "easyfsmod: accel=kvm requested but %s does not exist. Running this microvm on TCG "
-                "is silently ~50-100x slower and WILL time out the agent wait; refusing to fall back. "
-                "Set EASYFSMOD_ACCEL=kvm:tcg to allow TCG explicitly." % kvm)
+                "easyfsmod: accel=kvm requested but %s does not exist. TCG fallback is FORBIDDEN "
+                "(silently ~50-100x slower and it breaks illumos init). Provide KVM." % kvm)
         if not os.access(kvm, os.R_OK | os.W_OK):
             raise SystemExit(
-                "easyfsmod: accel=kvm requested but %s is not accessible to uid %d. In CI a hosted "
-                "runner needs `sudo chmod 666 /dev/kvm` (or add the user to the kvm group) before "
-                "running. Set EASYFSMOD_ACCEL=kvm:tcg to allow TCG explicitly."
+                "easyfsmod: accel=kvm requested but %s is not accessible to uid %d. TCG fallback is "
+                "FORBIDDEN; chmod 666 /dev/kvm (or add the user to the kvm group)."
                 % (kvm, os.getuid()))
 
     def argv(self) -> list[str]:
@@ -253,11 +251,11 @@ class Appliance:
         if not self.macos_bootstrap or not self.macos_bootstrap.exists():
             raise SystemExit("easyfsmod: boot_mode=macos needs a bootstrap script")
         from .macos import OSK, CPU_MODEL, HTTP_PORT
-        # = THE ACCELERATOR IS NOT `kvm:tcg`. ============================================
+        # = THE ACCELERATOR IS NOT `kvm`. ============================================
         #
         # MEASURED: macOS Recovery under TCG takes HOURS (it reached only ~40% of the boot bar in
         # twelve minutes and never finished inside a 30-minute budget), while the same image under
-        # KVM boots to the desktop in tens of seconds. `kvm:tcg` SILENTLY falls back to TCG when KVM is
+        # KVM boots to the desktop in tens of seconds. `kvm` SILENTLY falls back to TCG when KVM is
         # unavailable, so the guest looks "just slow" instead of broken. easyvm-macos hard-codes
         # `-machine q35,accel=kvm`, and so do we: a macOS guest that cannot get KVM is an ERROR here,
         # not a slow boot. `_check_accel()` already fails loudly for "kvm" without /dev/kvm.
