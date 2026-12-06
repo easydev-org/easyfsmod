@@ -600,12 +600,206 @@ def _free_port() -> int:
     return p
 
 
+# ============================================================================================
+# BOOTSTRAP MINIMAL (MVI): build a ~minimal Tribblix by using the already-published Tribblix disk
+# as the WORKER (it boots, autostarts the agent, has zap + repos + network), attach a fresh target
+# disk, and zap-install ONLY core-tribblix + kernel/platform + virtio drivers into a new pool —
+# skipping `base` (which is what makes the ISO install ~518M). This is the "add only what boot
+# needs" (mvix) route and should land far below the base install.
+# ============================================================================================
+
+# minimal package set: core-tribblix (SUNWcs/library/ksh/zfs/boot-loader/net/ssh/wget/zap/svr4)
+# + kernel & platform + just the virtio drivers we need under q35 + real-mode (MVI: panic w/o it)
+# + boot loader. NOTE: core-tribblix already pulls kernel security gss; kernel itself is separate.
+MINIMAL_EXTRA_PKGS = [
+    "TRIBsys-kernel", "TRIBsys-kernel-platform", "TRIBsys-boot-real-mode",
+    "TRIBdrv-i86pc-platform", "TRIBdrv-i86pc-ioat", "TRIBdrv-i86pc-fipe",
+    "TRIBdrv-misc-virtio", "TRIBdrv-storage-blkdev", "TRIBdrv-storage-vioblk",
+    "TRIBdrv-storage-vioscsi", "TRIBdrv-net-vioif", "TRIBdrv-ser-usbser", "TRIBdrv-usb",
+]
+
+
+def _minimal_bootstrap_script(agent_port: int, http_port: int) -> str:
+    """Runs in the WORKER (the published Tribblix disk). Creates a fresh pool on the target disk,
+    zap-installs core-tribblix + the minimal drivers into it, seeds the agent, and installs a boot
+    loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
+    extras = " ".join(MINIMAL_EXTRA_PKGS)
+    return r"""#!/bin/sh
+set -x
+# pick the target: the NON-root virtio disk (worker root is c1t0d0 / rpool). Choose the cXtXd0 that
+# is not the one backing rpool.
+ROOTDEV=$(zpool status -P rpool 2>/dev/null | awk '/\/dev\/dsk|c[0-9]+t[0-9]+d[0-9]+/{print $1; exit}')
+echo "worker root dev = $ROOTDEV"
+TARGET=""
+for d in /dev/dsk/c*t*d0; do
+  n=$(basename $d)
+  case "$ROOTDEV" in *"$n"*) continue;; esac
+  [ -e /dev/dsk/${n}s2 ] || continue
+  secs=$(prtvtoc /dev/dsk/${n}s2 2>/dev/null | awk '$1==2{print $5}')
+  [ -z "$secs" ] && continue
+  if [ "$secs" -gt 2000000 ] 2>/dev/null; then TARGET=$n; fi
+done
+echo "TARGET=$TARGET"
+[ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
+
+zpool create -f -O compression=lz4 -o failmode=continue rpool2 ${TARGET}
+zfs create -o mountpoint=legacy rpool2/ROOT
+zfs create -o mountpoint=/a rpool2/ROOT/tribblix
+zpool set bootfs=rpool2/ROOT/tribblix rpool2
+mkdir -p /a/var/sadm/pkg /a/export
+zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
+
+echo "== installing core-tribblix =="
+/usr/lib/zap/install-overlay -R /a core-tribblix 2>&1 | tail -8
+echo "== installing minimal kernel/drivers =="
+/usr/lib/zap/install-pkg -R /a %(extras)s 2>&1 | tail -8
+
+echo "== installed pkg count =="; ls /a/var/sadm/pkg 2>/dev/null | wc -l
+echo "== /a size =="; du -sh /a 2>/dev/null
+
+# extra dirs the boot needs (mirror live_install)
+cd /a
+ln -s ./usr/bin . 2>/dev/null
+mkdir -m 1777 tmp 2>/dev/null
+mkdir -p system/contract system/object system/boot proc mnt dev devices/pseudo 2>/dev/null
+mkdir -p dev/fd dev/rmt dev/swap dev/dsk dev/rdsk dev/net dev/ipnet dev/pts dev/term 2>/dev/null
+chgrp -R sys dev devices mnt 2>/dev/null
+chmod 555 system system/* proc 2>/dev/null
+
+# SMF seed repo (so first boot configures services)
+mkdir -p /a/etc/svc
+/usr/bin/rm -f /a/etc/svc/repository.db
+cp -p /lib/svc/seed/global.db /a/etc/svc/repository.db 2>/dev/null || true
+
+# agent binary + SMF manifest
+mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/lib/svc/manifest/site
+/usr/bin/curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent || /usr/bin/wget http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent
+chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<service_bundle type="manifest" name="easyvm-agent">
+  <service name="site/easyvm-agent" type="service" version="1">
+    <create_default_instance enabled="true"/>
+    <single_instance/>
+    <dependency name="network" grouping="require_all" restart_on="error" type="service">
+      <service_fmri value="svc:/milestone/network:default"/>
+    </dependency>
+    <exec_method type="method" name="start" exec="/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d" timeout_seconds="60">
+      <method_context><method_credential user="root"/></method_context>
+    </exec_method>
+    <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
+    <property_group name="restarter" type="framework">
+      <propval name="duration" type="astring" value="contract"/>
+    </property_group>
+  </service>
+</service_bundle>
+XML
+
+# persistent network so cold boot autostarts the agent
+echo dhcp > /a/etc/hostname.vioif0 2>/dev/null || true
+echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
+
+# configure devices + boot loader
+/a/usr/sbin/devfsadm -r /a 2>&1 | tail -3
+touch /a/reconfigure
+/usr/bin/rm -f /a/etc/svc/profile/generic.xml
+ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
+/sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
+/usr/bin/cat > /rpool2/boot/menu.lst <<EOF
+title FileOS Tribblix
+bootfs rpool2/ROOT/tribblix
+EOF
+sync
+echo BOOTSTRAP_DONE
+""" % {"extras": extras, "hp": http_port, "ap": agent_port}
+
+
+def build_minimal(work: pathlib.Path) -> pathlib.Path:
+    """Bootstrap a minimal Tribblix onto a fresh disk using the published Tribblix disk as the worker.
+    Requires EASYFSMOD_TRIBBLIX_WORKER (path to a bootable Tribblix raw with an autostarting agent)."""
+    from .. import Editor
+    work = pathlib.Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    worker = os.environ.get("EASYFSMOD_TRIBBLIX_WORKER")
+    if not worker or not pathlib.Path(worker).exists():
+        raise SystemExit("tribblix: set EASYFSMOD_TRIBBLIX_WORKER to a bootable Tribblix raw")
+    agent = fetch(AGENT_URL, work / "easyvm-agent")
+    http_port = _free_port()
+    httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(agent, httpdir / "easyvm-agent")
+    _serve_http(httpdir, http_port)
+
+    target = work / "tribblix-min.raw"
+    if not target.exists():
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
+
+    from ..agent import ReverseAgentServer
+    reverse = ReverseAgentServer(AGENT_PORT).start()
+    try:
+        # boot the worker appliance; attach the target as the second virtio disk; run bootstrap.
+        with Editor(work, fs="illumos-zfs", appliance_disk=worker) as ed:
+            ed.open(target)
+            say("worker up; running minimal bootstrap (core + drivers + agent) ...")
+            script = _minimal_bootstrap_script(AGENT_PORT, _free_port())
+            # write the script to the httpdir served to the worker and run it there
+            (httpdir / "boot.sh").write_text(script)
+            code, out = ed.run(
+                "cd /tmp; rm -f boot.sh; "
+                "(/usr/bin/curl -fsSL http://10.0.2.2:%d/boot.sh -o boot.sh || /usr/bin/wget http://10.0.2.2:%d/boot.sh -O boot.sh); "
+                "sh boot.sh" % (http_port, http_port),
+                timeout=3600)
+            print("== bootstrap output ==\n" + out[-4000:], flush=True)
+            print("rc=%d" % code, flush=True)
+            # NOTE: ed.close detaches/does not poweroff in this mode; we just need the disk written.
+        # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
+        say("PHASE 3: boot lightweight disk alone, verify agent autostart")
+        proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel="kvm:tcg",
+                                cpu=os.environ.get("EASYFSMOD_CPU", "host"))
+        try:
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix-min: boot qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    say("AUTOSTART OK: minimal disk agent connected on cold boot")
+                    break
+                con.pump(5)
+            else:
+                con.screendump(work / "shot_min_fail.ppm")
+                raise SystemExit("tribblix-min: agent did not autostart within 600s")
+            try: reverse.agent().shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired: proc.kill()
+        finally:
+            log3.close()
+    finally:
+        try: reverse.close()
+        except Exception: pass
+
+    say("punching holes + compressing minimal disk ...")
+    subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
+    packed = target.with_name(target.name + ".zst")
+    subprocess.run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(target)], check=True)
+    say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
+    return packed
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="tribblix.py")
     ap.add_argument("--work", default=os.environ.get("EASYVM_WORK", "/work"))
+    ap.add_argument("--minimal", action="store_true",
+                    help="bootstrap a minimal image from a worker Tribblix disk (needs EASYFSMOD_TRIBBLIX_WORKER)")
     a = ap.parse_args()
-    build_appliance(pathlib.Path(a.work))
+    if a.minimal:
+        build_minimal(pathlib.Path(a.work))
+    else:
+        build_appliance(pathlib.Path(a.work))
     return 0
 
 

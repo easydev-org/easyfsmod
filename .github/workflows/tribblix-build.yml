@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      minimal:
+        description: "自举最小化：用已发布 Tribblix 盘当 worker，只装 core+驱动(跳过 base)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,17 +49,45 @@ jobs:
           echo "EASYFSMOD_OVMF_CODE=/tmp/OVMF_CODE.fd" >> "$GITHUB_ENV"
           echo "EASYFSMOD_OVMF_VARS=/tmp/OVMF_VARS.fd" >> "$GITHUB_ENV"
           if [ "${{ inputs.debug }}" = "true" ]; then echo "EASYFSMOD_DEBUG=1" >> "$GITHUB_ENV"; fi
-      - name: 构建 Tribblix（活装 base-only + agent）
+      - name: 拉 worker 盘（自举最小化时需已发布 Tribblix 盘）
+        if: ${{ inputs.minimal }}
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/worker
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/worker")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-tribblix-disk", d/"worker.raw.zst"))
+          t = d/"worker.raw"
+          if open(got,"rb").read(4)==b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got!=t: got.rename(t)
+          print("worker:", t)
+          with open(os.environ["GITHUB_ENV"],"a") as f: f.write("EASYFSMOD_TRIBBLIX_WORKER=%s\n"%t)
+          PY
+      - name: 构建 Tribblix（base-only 活装 / 或自举最小化）
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          EASYVM_WORK="$PWD/img-tribblix" python3 -c "
-          import os, pathlib, sys
-          sys.path.insert(0, '.')
-          from easyfsmod.builder import tribblix
-          tribblix.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
-          "
+          if [ "${{ inputs.minimal }}" = "true" ]; then
+            EASYVM_WORK="$PWD/img-tribblix" python3 -c "
+            import os, pathlib, sys
+            sys.path.insert(0, '.')
+            from easyfsmod.builder import tribblix
+            tribblix.build_minimal(pathlib.Path(os.environ['EASYVM_WORK']))
+            "
+          else
+            EASYVM_WORK="$PWD/img-tribblix" python3 -c "
+            import os, pathlib, sys
+            sys.path.insert(0, '.')
+            from easyfsmod.builder import tribblix
+            tribblix.build_appliance(pathlib.Path(os.environ['EASYVM_WORK']))
+            "
+          fi
       - name: 截图转 jpg
         if: always()
         run: |
@@ -83,6 +116,10 @@ jobs:
           from easyvm.assets import push_many
           w = pathlib.Path("img-tribblix")
           reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          asyncio.run(push_many(reg, [("easyfsmod-tribblix-disk", w/"tribblix.raw.zst")]))
-          print("pushed easyfsmod-tribblix-disk")
+          if "${{ inputs.minimal }}" == "true":
+              tag, f = "easyfsmod-tribblix-min", w/"tribblix-min.raw.zst"
+          else:
+              tag, f = "easyfsmod-tribblix-disk", w/"tribblix.raw.zst"
+          asyncio.run(push_many(reg, [(tag, f)]))
+          print("pushed", tag)
           PY
