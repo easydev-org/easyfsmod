@@ -670,14 +670,21 @@ set -x
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
 TARGET="{tdev}"
 if [ -z "$TARGET" ]; then
-  # self-detect: the whole-disk cXtYdZ (has s2) that is NOT the device backing rpool
+  # The hot-added target is a FRESH, UNLABELED 8G disk: prtvtoc on its slice-2 yields no partition
+  # table (all other cXtYdZ are the worker's, which DO have a label/vtoc). Pick the first blank one,
+  # and print each disk's size so the choice is auditable.
   ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
+  echo "ROOT=$ROOT"
   for s2 in /dev/dsk/c*t*d*s2; do
     [ -e "$s2" ] || continue
     n=$(basename "$s2" | sed 's/s2$//')
-    case "$ROOT" in *"$n"*) continue;; esac
-    TARGET="$n"; break
+    case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
+    vt=$(prtvtoc "$s2" 2>/dev/null | awk '$1==2{print $5}')
+    sz=$(iostat -En "$s2" 2>/dev/null | awk -F'[. ]' '/Size:/{print $0}')
+    echo "cand $n vtoc2=$vt"
+    if [ -z "$vt" ] || [ "$vt" = "0" ]; then TARGET="$n"; echo "pick-blank $n"; fi
   done
+  [ -z "$TARGET" ] && { for s2 in /dev/dsk/c*t*d*s2; do n=$(basename "$s2"|sed 's/s2$//'); case "$ROOT" in *"$n"*) continue;; esac; TARGET="$n"; break; done; }
 fi
 TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
 echo "TARGET=$TARGET"
