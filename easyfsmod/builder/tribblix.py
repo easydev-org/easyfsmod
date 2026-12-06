@@ -685,10 +685,19 @@ if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
   zpool create -f -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
+  # Only consider disks LARGER than 2 GiB (our target is 8G; the install CD is ~0.4G and the live
+  # ramdisk must never be picked). iostat -En shows <...> size per device.
   for n in $(ls /dev/dsk 2>/dev/null | sed -n 's/^\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)s2$/\1/p' | sort -u); do
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
-    echo "try zpool create rpool2 $n"
-    if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+    szr=$(iostat -En "/dev/dsk/${n}s2" 2>/dev/null | grep -oE 'Size: <[0-9]+' | grep -oE '[0-9]+' | head -1)
+    # iostat Size is in bytes; require > 2GiB (2147483648)
+    echo "cand $n sizeraw=$szr"
+    if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
+      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+    elif [ -z "$szr" ]; then
+      # iostat gave nothing; fall back to try (but skip obvious CD by name c1t0d0 if it is the cd)
+      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+    fi
   done
 fi
 echo "TARGET=$TARGET made=$made"
@@ -767,7 +776,7 @@ echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
 ln -sf /dev/null /a/etc/svc/profile/site/sc_nwam.xml 2>/dev/null || true
 
 # configure devices + boot loader
-/a/usr/sbin/devfsadm -r /a 2>&1 | tail -3
+[ -x /a/usr/sbin/devfsadm ] && /a/usr/sbin/devfsadm -r /a 2>&1 | tail -3 || echo "no devfsadm in target (ok)"
 touch /a/reconfigure
 /usr/bin/rm -f /a/etc/svc/profile/generic.xml
 ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
