@@ -345,7 +345,9 @@ class Appliance:
         self._httpd = httpd
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-    def start(self, *, agent_timeout: float = 360, wait_agent: bool = True) -> "Appliance":
+    def start(self, *, agent_timeout: float | None = None, wait_agent: bool = True) -> "Appliance":
+        if agent_timeout is None:
+            agent_timeout = float(os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "360"))
         from .agent import Agent, HttpAgent, ReverseAgentServer
         if self.boot_mode == "macos":
             self._serve_http()

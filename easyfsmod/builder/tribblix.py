@@ -430,9 +430,8 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         finally:
             log3.close()
     finally:
-        if reverse is not None:
-            try: reverse.close()
-            except Exception: pass
+        try: reverse.close()
+        except Exception: pass
 
     # The target is an 8G raw that qemu wrote densely (mostly zero blocks in the sparse tail). Punch
     # the all-zero blocks back into holes before compressing — the difference between a ~590M image
@@ -626,28 +625,21 @@ MINIMAL_EXTRA_PKGS = [
 ]
 
 
-def _minimal_bootstrap_script(agent_port: int, http_port: int) -> str:
+def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str) -> str:
     """Runs in the WORKER (the published Tribblix disk). Creates a fresh pool on the target disk,
     zap-installs core-tribblix + the minimal drivers into it, seeds the agent, and installs a boot
     loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
     extras = " ".join(MINIMAL_EXTRA_PKGS)
     return r"""#!/bin/sh
 set -x
-# pick the target: the NON-root virtio disk (worker root is c1t0d0 / rpool). Choose the cXtXd0 that
-# is not the one backing rpool.
-ROOTDEV=$(zpool status -P rpool 2>/dev/null | awk '/\/dev\/dsk|c[0-9]+t[0-9]+d[0-9]+/{print $1; exit}')
-echo "worker root dev = $ROOTDEV"
-TARGET=""
-for d in /dev/dsk/c*t*d0; do
-  n=$(basename $d)
-  case "$ROOTDEV" in *"$n"*) continue;; esac
-  [ -e /dev/dsk/${n}s2 ] || continue
-  secs=$(prtvtoc /dev/dsk/${n}s2 2>/dev/null | awk '$1==2{print $5}')
-  [ -z "$secs" ] && continue
-  if [ "$secs" -gt 2000000 ] 2>/dev/null; then TARGET=$n; fi
-done
+# the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
+# Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
+TARGET=$(basename "{tdev}" 2>/dev/null | sed 's/s2$//')
+[ -z "$TARGET" ] && TARGET="{tdev}"
+TARGET=$(echo "$TARGET" | sed 's#^/dev/[rd]*sk/##')
 echo "TARGET=$TARGET"
-[ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
+# verify it exists (whole-disk slice 2)
+[ -e /dev/dsk/${TARGET}s2 ] || [ -e /dev/rdsk/${TARGET}s2 ] || echo "WARN target node missing, will try anyway"
 
 zpool create -f -O compression=lz4 -o failmode=continue rpool2 ${TARGET}
 zfs create -o mountpoint=legacy rpool2/ROOT
@@ -719,7 +711,7 @@ bootfs rpool2/ROOT/tribblix
 EOF
 sync
 echo BOOTSTRAP_DONE
-""" % {"extras": extras, "hp": http_port, "ap": agent_port}
+""" % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev}
 
 
 def build_minimal(work: pathlib.Path) -> pathlib.Path:
@@ -742,80 +734,51 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
-    # Our own reverse server for the WORKER's agent (the worker bakes -connect 10.0.2.2:47590).
+    # Use Editor with hotplug: the WORKER boots ALONE (its own disk only — attaching a second disk at
+    # boot made illumos init crash-loop), then the target is hot-attached as a USB disk to install into.
+    from .. import Editor
+    target_str = str(target)
+    os.environ["EASYFSMOD_AGENT_TIMEOUT"] = os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "720")
+    with Editor(work, fs="illumos-zfs", appliance_disk=worker, hotplug=True) as ed:
+        ed.open(target_str, format="raw")   # hot-attach target
+        tdev = ed._device                     # guest device of the hot-added target (e.g. c2t...)
+        say("worker up; target hot-attached as %s; installing core+drivers+agent ..." % tdev)
+        script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
+        (httpdir / "boot.sh").write_text(script)
+        c0, o0 = ed.run("echo WORKER_ALIVE", timeout=60)
+        print("worker sanity: rc=%d out=%r" % (c0, o0[:120]), flush=True)
+        code, out = ed.run(
+            "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
+            timeout=3600)
+        print("== bootstrap output ==\n" + out[-5000:], flush=True)
+        print("rc=%d" % code, flush=True)
+    # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
+    say("PHASE 3: boot lightweight disk alone, verify agent autostart")
+    from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
+    proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel="kvm:tcg",
+                            cpu=os.environ.get("EASYFSMOD_CPU", "host"))
     try:
-        # boot worker (its disk) + target (second disk); worker's agent dials our reverse server.
-        say("booting worker + target ...")
-        proc, con, logw = _qemu(work, None, target, boot_from_disk=False, accel="kvm:tcg",
-                                cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
-        try:
-            say("waiting for worker agent (up to 600s) ...")
-            deadline = time.time() + 600
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise SystemExit("tribblix-min: worker qemu exited (%d)" % proc.returncode)
-                if reverse.healthz():
-                    break
-                con.pump(5)
-            else:
-                con.screendump(work / "shot_worker_timeout.ppm")
-                raise SystemExit("tribblix-min: worker agent never answered within 600s (see shot_worker_timeout)")
-            ag = reverse.agent()
-            script = _minimal_bootstrap_script(AGENT_PORT, http_port)
-            (httpdir / "boot.sh").write_text(script)
-            say("worker up; installing core + drivers + agent into /a ...")
-            c0, o0 = ag.exec("echo WORKER_ALIVE", timeout=60)
-            print("worker sanity: rc=%d out=%r" % (c0, o0[:120]), flush=True)
-            code, out = ag.exec(
-                "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
-                timeout=3600)
-            print("== bootstrap output ==\n" + out[-5000:], flush=True)
-            print("rc=%d" % code, flush=True)
-            # cleanly stop the worker before phase 3
-            try: ag.shutdown()
-            except Exception: pass
-            try: proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.terminate(); proc.wait(timeout=30)
-        finally:
-            logw.close(); 
-            try: con.mon.close()
-            except Exception: pass
-            try: reverse.close()
-            except Exception: pass
-            reverse = None
-        # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
-        say("PHASE 3: boot lightweight disk alone, verify agent autostart")
-        from ..agent import ReverseAgentServer
-        reverse = ReverseAgentServer(AGENT_PORT).start()
-        proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel="kvm:tcg",
-                                cpu=os.environ.get("EASYFSMOD_CPU", "host"))
-        try:
-            deadline = time.time() + 600
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise SystemExit("tribblix-min: boot qemu exited (%d)" % proc.returncode)
-                if reverse.healthz():
-                    say("AUTOSTART OK: minimal disk agent connected on cold boot")
-                    break
-                con.pump(5)
-            else:
-                con.screendump(work / "shot_min_fail.ppm")
-                raise SystemExit("tribblix-min: agent did not autostart within 600s")
-            try: reverse.agent().shutdown()
-            except Exception: pass
-            try: proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try: proc.wait(timeout=30)
-                except subprocess.TimeoutExpired: proc.kill()
-        finally:
-            log3.close()
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise SystemExit("tribblix-min: boot qemu exited (%d)" % proc.returncode)
+            if reverse.healthz():
+                say("AUTOSTART OK: minimal disk agent connected on cold boot")
+                break
+            con.pump(5)
+        else:
+            con.screendump(work / "shot_min_fail.ppm")
+            raise SystemExit("tribblix-min: agent did not autostart within 600s")
+        try: reverse.agent().shutdown()
+        except Exception: pass
+        try: proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try: proc.wait(timeout=30)
+            except subprocess.TimeoutExpired: proc.kill()
     finally:
-        if reverse is not None:
-            try: reverse.close()
-            except Exception: pass
+        log3.close()
 
     say("punching holes + compressing minimal disk ...")
     subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
