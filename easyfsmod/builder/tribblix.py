@@ -839,6 +839,19 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": str(target)})
         qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "usb-bus.0", "drive": "hpt", "id": "usb-hpt"})
         import time as _t; _t.sleep(4)
+        # Bring up networking explicitly (network/IP is unreliable at boot: vioif0 gets no address,
+        # ipfilter/nwamd go to maintenance). Static 10.0.2.15 on vioif0 so wget can reach the host.
+        netsetup = [
+            "svcadm disable -t network/physical network/ipfilter network/ip-interface-management 2>/dev/null",
+            "svcadm disable -t network/nwam 2>/dev/null",
+            "ifconfig vioif0 plumb",
+            "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
+            "route add default 10.0.2.2",
+            "ping -c1 10.0.2.2",
+        ]
+        for line in netsetup:
+            con.keys(line + "\r"); con.pump(2)
+        con.dbgshot(work, "w2b_net")
         # find the new disk in the guest via sendkey, and run the bootstrap script (served over HTTP).
         # The hot-added USB disk shows as a new cXtYdZ; pick the one not backing rpool.
         find = ("cd /tmp; rm -f boot.sh; wget http://10.0.2.2:%d/boot.sh; "
