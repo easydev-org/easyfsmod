@@ -667,30 +667,27 @@ def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str) -> str
 set -x
 # the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
+# Robust self-detect: the hot-added 8G target is the cXtYdZ we can successfully `zpool create rpool2`
+# on (MEASURED: worker root=c1t0d0 and a few phantom cXtYdZ exist that are NOT usable whole disks).
+ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
+echo "ROOT=$ROOT"
+devfsadm 2>/dev/null || true
 TARGET="{tdev}"
-if [ -z "$TARGET" ]; then
-  # The hot-added target is a FRESH, UNLABELED 8G disk: prtvtoc on its slice-2 yields no partition
-  # table (all other cXtYdZ are the worker's, which DO have a label/vtoc). Pick the first blank one,
-  # and print each disk's size so the choice is auditable.
-  ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
-  echo "ROOT=$ROOT"
-  for s2 in /dev/dsk/c*t*d*s2; do
-    [ -e "$s2" ] || continue
-    n=$(basename "$s2" | sed 's/s2$//')
+made=""
+if [ -n "$TARGET" ]; then
+  TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
+  zpool create -f -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
+else
+  for n in $(ls /dev/dsk 2>/dev/null | sed -n 's/^\(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)s2$/\1/p' | sort -u); do
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
-    vt=$(prtvtoc "$s2" 2>/dev/null | awk '$1==2{print $5}')
-    sz=$(iostat -En "$s2" 2>/dev/null | awk -F'[. ]' '/Size:/{print $0}')
-    echo "cand $n vtoc2=$vt"
-    if [ -z "$vt" ] || [ "$vt" = "0" ]; then TARGET="$n"; echo "pick-blank $n"; fi
+    echo "try zpool create rpool2 $n"
+    if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
   done
-  [ -z "$TARGET" ] && { for s2 in /dev/dsk/c*t*d*s2; do n=$(basename "$s2"|sed 's/s2$//'); case "$ROOT" in *"$n"*) continue;; esac; TARGET="$n"; break; done; }
 fi
-TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
-echo "TARGET=$TARGET"
-# verify it exists (whole-disk slice 2)
-[ -e /dev/dsk/${TARGET}s2 ] || [ -e /dev/rdsk/${TARGET}s2 ] || echo "WARN target node missing, will try anyway"
+echo "TARGET=$TARGET made=$made"
+[ -z "$made" ] && { echo NO_TARGET; exit 1; }
 
-zpool create -f -O compression=lz4 -o failmode=continue rpool2 ${TARGET}
+zpool set failmode=continue rpool2 2>/dev/null || true
 zfs create -o mountpoint=legacy rpool2/ROOT
 zfs create -o mountpoint=/a rpool2/ROOT/tribblix
 zpool set bootfs=rpool2/ROOT/tribblix rpool2
