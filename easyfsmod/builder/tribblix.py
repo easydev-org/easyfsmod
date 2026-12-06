@@ -858,17 +858,25 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         con._mon("drive_add 0 if=none,file=%s,format=raw,id=hpt" % str(target), wait=0.5)
         con._mon("device_add usb-storage,bus=usb-bus.0,drive=hpt,id=usb-hpt", wait=0.5)
         import time as _t; _t.sleep(4)
-        # MEASURED (local KVM screenshot): the installed Tribblix runs NWAM which leaves vioif0 with NO
-        # address. Disabling NWAM + enabling the classic network/physical:default makes ipadm apply the
-        # persisted static 10.0.2.15/24 on vioif0, then ping 10.0.2.2 works. This is what unblocks wget.
+        # MEASURED (local KVM): the installed Tribblix runs NWAM which leaves vioif0 addressless. Disable
+        # NWAM, enable classic network/physical:default, then EXPLICITLY create the static address (do NOT
+        # rely on any persisted ipadm.conf — the pulled worker disk may not carry it). Order matters:
+        # create-if/add-addr only work once NWAM has released vioif0.
+        # Disable NWAM (async, it can block), then bring vioif0 up with a static address explicitly.
+        # Use ifconfig (works once NWAM released the interface) + ipadm; verify with show-addr. Generous
+        # per-command wait so a blocking svcadm never swallows the next keystrokes.
         netsetup = [
-            "svcadm disable -s network/physical:nwam",
-            "svcadm enable -s network/physical:default",
-            "ipadm show-addr",
-            "ping -c1 10.0.2.2",
+            ("svcadm disable network/physical:nwam", 8),
+            ("ifconfig vioif0 plumb 2>&1 || true", 3),
+            ("ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up 2>&1 || true", 3),
+            ("ipadm create-if vioif0 2>&1 || true", 3),
+            ("ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>&1 || true", 3),
+            ("route add default 10.0.2.2 2>&1 || true", 3),
+            ("ipadm show-addr vioif0/v4", 3),
+            ("ping -c1 10.0.2.2", 3),
         ]
-        for line in netsetup:
-            con.keys(line + "\r"); con.pump(5)
+        for line, w in netsetup:
+            con.keys(line + "\r"); con.pump(w)
         con.dbgshot(work, "w2b_net")
         # find the new disk in the guest via sendkey, and run the bootstrap script (served over HTTP).
         # The hot-added USB disk shows as a new cXtYdZ; pick the one not backing rpool.
