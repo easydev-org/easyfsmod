@@ -293,6 +293,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
     accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
@@ -806,6 +807,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
     try:
@@ -813,7 +815,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         # the target are added at RUNTIME via QMP after the worker's agent is up — putting qemu-xhci on
         # the boot command line makes Tribblix init crash-loop (signal 9), unlike OmniOS.
         say("booting worker alone (no boot-time xhci) ...")
-        proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel="kvm:tcg",
+        proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel=_accel,
                                 cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
         try:
             say("waiting for worker agent (up to 700s) ...")
@@ -867,9 +869,10 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
 
     # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
     say("PHASE 3: boot lightweight disk alone, verify agent autostart")
+    _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
     from ..agent import ReverseAgentServer
     reverse = ReverseAgentServer(AGENT_PORT).start()
-    proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel="kvm:tcg",
+    proc, con, log3 = _qemu(work, None, target, boot_from_disk=True, accel=_accel,
                             cpu=os.environ.get("EASYFSMOD_CPU", "host"))
     try:
         deadline = time.time() + 600
