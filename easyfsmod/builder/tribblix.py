@@ -357,6 +357,10 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                 raise SystemExit("tribblix: guest did NOT fetch setup.sh - see shot 04a_fetch_failed")
             say("running setup.sh (install base-only + seed agent) ...")
             con.keys("sh setup.sh\r")
+            # Capture the disk-selection + zpool output while it is still on the VGA console. The
+            # bootstrap prints iostat/format/candidates early; a shot ~8s in catches it.
+            con.pump(8)
+            con.dbgshot(work, "04a_setup_start")
             # Detect real install progress host-side: live_install creates a zpool on target.raw, so
             # its ALLOCATED blocks grow well beyond an empty 8G sparse file. Poll `du` (disk usage).
             import subprocess as _sp
@@ -364,16 +368,20 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                 .stdout.split()[0]
             say("target.raw disk-usage before install: %s MiB" % base_used)
             ok = False
-            for _ in range(120):   # up to 1200s
+            for _i in range(120):   # up to 1200s
                 used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True).stdout.split()[0]
                 if int(used) > int(base_used) + 200:   # >200 MiB written => install happened
                     say("install detected (target.raw grew to %s MiB)" % used)
                     ok = True
                     break
+                if _i in (6, 18, 36, 60):          # ~60s, 180s, 360s, 600s: snapshot progress
+                    con.dbgshot(work, "04p_%03ds" % (_i * 10))
                 time.sleep(10)
             if not ok:
                 con.dbgshot(work, "04b_install_nogrow")
                 say("WARN: target.raw did not grow - install may have failed; see shot 04b")
+            else:
+                con.dbgshot(work, "04c_install_ok")
             time.sleep(120)  # let live_install finish (bootloader/reconfigure) before powering off
             con.dbgshot(work, "04_installed")
         finally:
