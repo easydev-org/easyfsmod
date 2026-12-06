@@ -240,11 +240,11 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
            "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars]
     if worker is not None:
-        # worker boots (bootindex 0); target is a second virtio disk for it to install onto.
+        # worker boots ALONE (bootindex 0) from its own virtio disk; a qemu-xhci controller is present so
+        # the target can be HOT-ADDED as usb-storage after boot (attaching it at boot crash-loops init).
         cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
                 "-device", "virtio-blk-pci,drive=wk,bootindex=0",
-                "-drive", "file=%s,if=none,format=raw,id=hd" % target,
-                "-device", "virtio-blk-pci,drive=hd"]
+                "-device", "qemu-xhci,id=xhci"]
     elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
@@ -256,6 +256,7 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     cmd += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
             "-serial", "unix:%s,server=on,wait=off" % ser_path,
             "-monitor", "unix:%s,server=on,wait=off" % mon_path,
+            "-qmp", "unix:%s,server=on,wait=off" % (work / "qmp.sock"),
             "-display", "none", "-no-reboot"]
     log = open(work / ("console_%s.log" % ("worker" if worker else ("boot" if boot_from_disk else "inst"))), "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -704,14 +705,57 @@ echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
 touch /a/reconfigure
 /usr/bin/rm -f /a/etc/svc/profile/generic.xml
 ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
-/sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
-/usr/bin/cat > /rpool2/boot/menu.lst <<EOF
+mkdir -p /a/boot
+/usr/bin/cat > /a/boot/menu.lst <<EOF
 title FileOS Tribblix
 bootfs rpool2/ROOT/tribblix
 EOF
+/sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
 sync
 echo BOOTSTRAP_DONE
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev}
+
+
+class _QMP:
+    """Minimal QMP client for runtime USB hotplug (attach a target disk after the worker booted, so the
+    worker's root stays on its own virtio disk and init does not crash-loop)."""
+    def __init__(self, path: pathlib.Path):
+        import json, socket as _socket, time as _t
+        self._json = json
+        for _ in range(120):
+            if path.exists():
+                try:
+                    self.s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                    self.s.connect(str(path)); break
+                except OSError:
+                    pass
+            _t.sleep(0.5)
+        else:
+            raise SystemExit("tribblix: qmp socket never appeared")
+        self.f = self.s.makefile("rwb")
+        self._json.loads(self.f.readline())          # greeting
+        self.send({"execute": "qmp_capabilities"})
+
+    def send(self, obj):
+        self.f.write((self._json.dumps(obj) + "\n").encode()); self.f.flush()
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise RuntimeError("qmp closed")
+            msg = self._json.loads(line)
+            if "event" in msg and "return" not in msg and "error" not in msg:
+                continue
+            if "error" in msg:
+                raise RuntimeError("qmp: %s" % msg["error"])
+            return msg.get("return")
+
+    def cmd(self, execute, **args):
+        return self.send({"execute": execute, "arguments": args} if args else {"execute": execute})
+
+    def hotplug_usb_storage(self, path, node="hpt", dev="usb-hpt"):
+        self.cmd("blockdev-add", **{"driver": "file", "node-name": node, "filename": str(path)})
+        self.cmd("device_add", **{"driver": "usb-storage", "bus": "xhci.0", "drive": node, "id": dev})
+        return dev
 
 
 def build_minimal(work: pathlib.Path) -> pathlib.Path:
@@ -729,29 +773,77 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
 
-    reverse = None
     target = work / "tribblix-min.raw"
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
-    # Use Editor with hotplug: the WORKER boots ALONE (its own disk only — attaching a second disk at
-    # boot made illumos init crash-loop), then the target is hot-attached as a USB disk to install into.
-    from .. import Editor
-    target_str = str(target)
-    os.environ["EASYFSMOD_AGENT_TIMEOUT"] = os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "720")
-    with Editor(work, fs="illumos-zfs", appliance_disk=worker, hotplug=True) as ed:
-        ed.open(target_str, format="raw")   # hot-attach target
-        tdev = ed._device                     # guest device of the hot-added target (e.g. c2t...)
-        say("worker up; target hot-attached as %s; installing core+drivers+agent ..." % tdev)
-        script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
-        (httpdir / "boot.sh").write_text(script)
-        c0, o0 = ed.run("echo WORKER_ALIVE", timeout=60)
-        print("worker sanity: rc=%d out=%r" % (c0, o0[:120]), flush=True)
-        code, out = ed.run(
-            "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
-            timeout=3600)
-        print("== bootstrap output ==\n" + out[-5000:], flush=True)
-        print("rc=%d" % code, flush=True)
+    from ..agent import ReverseAgentServer
+    reverse = ReverseAgentServer(AGENT_PORT).start()
+    try:
+        # boot the WORKER ALONE (its own virtio disk) + xhci controller; wait for its agent.
+        say("booting worker alone (xhci controller present) ...")
+        proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel="kvm:tcg",
+                                cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
+        try:
+            say("waiting for worker agent (up to 700s) ...")
+            deadline = time.time() + 700
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix-min: worker qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    break
+                con.pump(5)
+            else:
+                con.screendump(work / "shot_worker_timeout.ppm")
+                raise SystemExit("tribblix-min: worker agent never answered within 700s")
+            ag = reverse.agent()
+            say("worker up; hot-adding target as usb-storage ...")
+            qmp = _QMP(work / "qmp.sock")
+            qmp.hotplug_usb_storage(target)
+            # tell the guest to rescan for the new USB disk, then find the cXtYdZ that is not the root.
+            code, out = ag.exec(
+                "devfsadm 2>/dev/null; sleep 3; "
+                "for s in /dev/dsk/c*t*d*s2; do echo $s; done", timeout=120)
+            print("guest disks after hotplug:\n" + out, flush=True)
+            # pick the target: a whole-disk s2 that exists and is NOT on the worker's rpool device.
+            # (The worker root is rpool on some cXtYdZ; the hot-added disk is a different cXtYdZ.)
+            c0, o0 = ag.exec(
+                "zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1",
+                timeout=60)
+            rootdev = o0.strip()
+            print("worker root dev:", rootdev, flush=True)
+            tdev = ""
+            import re as _re
+            for m in _re.finditer(r"/dev/dsk/(c\d+t\d+d\d+)s2", out):
+                cand = m.group(1)
+                if cand and cand not in rootdev:
+                    tdev = cand; break
+            if not tdev:
+                # fall back: any s2 whose name != root dev
+                for m in _re.finditer(r"(c\d+t\d+d\d+)", out):
+                    if m.group(1) not in rootdev:
+                        tdev = m.group(1); break
+            say("target device = %s" % tdev)
+            script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
+            (httpdir / "boot.sh").write_text(script)
+            code, out = ag.exec(
+                "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
+                timeout=3600)
+            print("== bootstrap output ==\n" + out[-5000:], flush=True)
+            print("rc=%d" % code, flush=True)
+            try: ag.shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate(); proc.wait(timeout=30)
+        finally:
+            logw.close()
+            try: con.mon.close()
+            except Exception: pass
+    finally:
+        try: reverse.close()
+        except Exception: pass
+
     # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
     say("PHASE 3: boot lightweight disk alone, verify agent autostart")
     from ..agent import ReverseAgentServer
