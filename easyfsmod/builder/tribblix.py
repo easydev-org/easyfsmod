@@ -442,11 +442,9 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         try: reverse.close()
         except Exception: pass
 
-    # The target is an 8G raw that qemu wrote densely (mostly zero blocks in the sparse tail). Punch
-    # the all-zero blocks back into holes before compressing — the difference between a ~590M image
-    # and a ~50M one (zstd of holes vs zstd of realised zeros).
-    say("punching zero holes into target.raw ...")
-    subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
+    # DO NOT fallocate --dig-holes this disk: it is a ZFS pool. ZFS stores real zero data blocks and
+    # checksums them; punching those into sparse holes corrupts the pool and makes the installed
+    # system's init crash-loop on boot. zstd compresses the genuine sparse tail (from truncate) fine.
     packed = target.with_name(target.name + ".zst")
     subprocess.run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(target)], check=True)
     say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
@@ -895,8 +893,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     finally:
         log3.close()
 
-    say("punching holes + compressing minimal disk ...")
-    subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
+    say("compressing minimal disk (NO dig-holes: ZFS disk) ...")
     packed = target.with_name(target.name + ".zst")
     subprocess.run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(target)], check=True)
     say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
