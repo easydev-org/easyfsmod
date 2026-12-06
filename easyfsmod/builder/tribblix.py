@@ -248,9 +248,11 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
         # Worker boots alone with an EMPTY PCIe root port reserved for a later xhci hotplug. Adding
         # qemu-xhci on the boot cmdline crashes Tribblix init (signal 9); the root port itself is inert,
         # and we hot-add xhci onto it after boot.
+        # Boot the worker with EXACTLY the phase-3-stable device set (virtio-blk + net + the -usb/UHCI
+        # controller from _qemu's base args). No xhci, no pcie-root-port — Tribblix init crash-loops if
+        # any extra PCIe device is present at boot. usb-storage is hot-added onto usb-bus.0 (UHCI) later.
         cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
-                "-device", "virtio-blk-pci,drive=wk,bootindex=0",
-                "-device", "pcie-root-port,id=rp1,chassis=1,slot=1"]
+                "-device", "virtio-blk-pci,drive=wk,bootindex=0"]
     elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
@@ -828,13 +830,11 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
                 con.screendump(work / "shot_worker_timeout.ppm")
                 raise SystemExit("tribblix-min: worker agent never answered within 700s")
             ag = reverse.agent()
-            say("worker up; adding xhci + usb-storage at runtime via QMP ...")
+            say("worker up; hot-adding target as usb-storage on usb-bus.0 (UHCI) ...")
             qmp = _QMP(work / "qmp.sock")
-            qmp.cmd("device_add", **{"driver": "qemu-xhci", "id": "xhci", "bus": "rp1"})
-            import time as _t; _t.sleep(2)
             target_str = str(target)
             qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": target_str})
-            qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "xhci.0", "drive": "hpt", "id": "usb-hpt"})
+            qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "usb-bus.0", "drive": "hpt", "id": "usb-hpt"})
             # find the newly-added cXtYdZ (not the worker root) after devfsadm
             code, out = ag.exec(
                 "devfsadm 2>/dev/null; sleep 4; for s in /dev/dsk/c*t*d*s2; do echo $s; done", timeout=120)
