@@ -881,8 +881,18 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         # We still need the target device name for the script; pass it via env discovery INSIDE boot.sh
         # (boot.sh already normalises; here we just run it, it self-detects the non-root disk).
         con.keys("sh /tmp/boot.sh\r")
-        say("running bootstrap in worker (install core+drivers+agent, up to ~30 min) ...")
-        con.pump(1700)
+        say("running bootstrap in worker (install core+drivers+agent) ...")
+        # capture live screenshots every ~120s so a failure inside boot.sh is visible, and stop early
+        # once the target pool appears (target.raw grows) instead of blind-waiting 1700s.
+        import subprocess as _sp
+        for _i in range(14):   # up to ~28 min
+            con.pump(120)
+            con.dbgshot(work, "w4_boot_%02d" % _i)
+            used = _sp.run(["du", "-sm", str(target)], capture_output=True, text=True).stdout.split()[0]
+            if int(used) > 100:
+                say("target pool materialised (%s MiB) — install progressing" % used)
+                break
+            # if boot.sh finished (prompt back) but target still empty => failed; break after 3 shots
         con.dbgshot(work, "w4_installed")
     finally:
         logw.close()
