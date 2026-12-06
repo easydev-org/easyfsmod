@@ -459,7 +459,9 @@ echo "TARGET=$TARGET BEST=$BEST"
 [ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
 
 cd /root
-./live_install.sh -G "$TARGET" > /tmp/setup.log 2>&1
+# NO swap zvol: the default 2g swap volume is laid down as 2G of data that bloats the raw image
+# (and zstd can't shrink ZFS-committed blocks). Disabling it is the single biggest size win.
+./live_install.sh -G "$TARGET" -s "" > /tmp/setup.log 2>&1
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
 
