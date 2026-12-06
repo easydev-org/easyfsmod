@@ -402,8 +402,13 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         try: reverse.close()
         except Exception: pass
 
+    # The target is an 8G raw that qemu wrote densely (mostly zero blocks in the sparse tail). Punch
+    # the all-zero blocks back into holes before compressing — the difference between a ~590M image
+    # and a ~50M one (zstd of holes vs zstd of realised zeros).
+    say("punching zero holes into target.raw ...")
+    subprocess.run(["fallocate", "--dig-holes", str(target)], check=False)
     packed = target.with_name(target.name + ".zst")
-    subprocess.run(["zstd", "-T0", "-12", "-q", "-f", "-o", str(packed), str(target)], check=True)
+    subprocess.run(["zstd", "-T0", "-19", "-q", "-f", "-o", str(packed), str(target)], check=True)
     say("done: %s (%d MiB)" % (packed.name, packed.stat().st_size >> 20))
     return packed
 
