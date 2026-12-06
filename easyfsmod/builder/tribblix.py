@@ -295,6 +295,8 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             setup = _setup_script(http_port, AGENT_PORT)
             (httpdir / "setup.sh").write_text(setup)
             (httpdir / "setup.sh").chmod(0o644)
+            (httpdir / "phase2.sh").write_text(_phase2_script(http_port, AGENT_PORT))
+            (httpdir / "phase2.sh").chmod(0o644)
             say("fetching setup.sh in guest (simple discrete commands) ...")
             url = "http://10.0.2.2:%d/setup.sh" % http_port
             # short, discrete lines (avoid long sendkey strings that can drop chars)
@@ -336,8 +338,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             if not ok:
                 con.dbgshot(work, "04b_install_nogrow")
                 say("WARN: target.raw did not grow - install may have failed; see shot 04b")
-            time.sleep(60)   # let seed (agent+rc.local) finish
-            con.dbgshot(work, "04_installed")
+            time.sleep(120)  # let live_install finish (bootloader/reconfigure) before powering off
             con.dbgshot(work, "04_installed")
         finally:
             try: proc.terminate(); proc.wait(timeout=30)
@@ -352,24 +353,30 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
         try:
             # wait for the installed system to finish booting (login prompt ~60-90s)
             con.pump(95)
-            # log in as root on the installed system and diagnose/start the agent manually.
+            # log in as root on the installed system
             con.keys("root\r"); con.pump(3)
             con.keys("tribblix\r"); con.pump(6)
             con.dbgshot(work, "05b_installed_login")
-            # diagnostics + manual agent start; also ensure network is up on the installed system.
-            diag = [
-                "ifconfig vioif0 plumb",
-                "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
-                "route add default 10.0.2.2",
-                "/usr/sbin/svcs -a | grep -i easyvm",
-                "cat /var/log/easyvm-agent.log 2>/dev/null",
-                "/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%d >/var/log/ag2.log 2>&1 &" % AGENT_PORT,
+            # bring up networking the illumos way (the installed system uses ipadm/svc-network). Try
+            # the standard physical service + DHCP, then a static fallback.
+            net = [
+                "svcadm enable network/physical:default",
+                "svcadm enable network/ip-interface-management:default 2>/dev/null",
+                "ipadm create-if vioif0 2>/dev/null",
+                "ipadm create-addr -T dhcp vioif0/v4 2>/dev/null",
+                "ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4static 2>/dev/null",
+                "ipadm show-addr vioif0/v4",
+                "ifconfig vioif0",
             ]
-            for line in diag:
-                con.keys(line + "\r"); con.pump(3)
-            con.dbgshot(work, "05c_after_manual_start")
-            # now poll for the reverse connection (agent started manually if SMF didn't)
-            deadline = time.time() + 900
+            for line in net:
+                con.keys(line + "\r"); con.pump(2)
+            # fetch + run phase2.sh (installs agent + SMF service + starts it)
+            url = "http://10.0.2.2:%d/phase2.sh" % http_port
+            con.keys("cd /tmp; rm -f phase2.sh; wget %s\r" % url); con.pump(4)
+            con.keys("sh phase2.sh\r"); con.pump(10)
+            con.dbgshot(work, "05c_phase2_ran")
+            # poll for the reverse connection
+            deadline = time.time() + 600
             while time.time() < deadline:
                 if proc.poll() is not None:
                     raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
@@ -380,7 +387,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             else:
                 con.dbgshot(work, "06_boot_timeout")
                 tail = (work / "console_boot.log").read_text(errors="replace")[-2000:]
-                raise SystemExit("tribblix: agent never dialed back within 900s\n%s" % tail)
+                raise SystemExit("tribblix: agent never dialed back within 600s\n%s" % tail)
             con.dbgshot(work, "06_agent_up")
             try: reverse.agent().shutdown()
             except Exception: pass
@@ -456,17 +463,28 @@ cd /root
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
 
-mkdir -p /a/opt/easyfsmod/bin /a/var/log
-for T in /usr/bin/curl /usr/bin/wget curl wget; do ($T -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null || $T -q http://10.0.2.2:%(hp)d/easyvm-agent -O /a/opt/easyfsmod/bin/easyvm-agent 2>/dev/null) && [ -s /a/opt/easyfsmod/bin/easyvm-agent ] && break; done
-[ -s /a/opt/easyfsmod/bin/easyvm-agent ] || /usr/bin/ftp -o /a/opt/easyfsmod/bin/easyvm-agent http://10.0.2.2:%(hp)d/easyvm-agent
-chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
+# agent install is done in phase 2 (inside the booted installed system), not here.
+sync
+echo INSTALLED
+echo SEEDED
+""" % {"hp": http_port, "ap": agent_port}
 
-# Agent as an SMF service (Tribblix is SMF, not rc3.d). Write the manifest into the new root and
-# import it with svccfg -R (alternate root), then enable.
-# Drop the SMF manifest into the new root's site manifest dir; SMF auto-imports it on boot and the
-# enabled="true" default instance starts it. (svccfg has no -R alternate-root option.)
-mkdir -p /a/lib/svc/manifest/site
-cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
+
+def _phase2_script(http_port: int, agent_port: int) -> str:
+    """Runs INSIDE the booted installed Tribblix system (real root): fetch the agent, install it as an
+    SMF service, start it. Networking is already brought up by the caller."""
+    return r"""#!/bin/sh
+set -x
+mkdir -p /opt/easyfsmod/bin /var/log
+cd /tmp
+rm -f easyvm-agent
+curl -fsSL http://10.0.2.2:%(hp)d/easyvm-agent -o easyvm-agent || wget http://10.0.2.2:%(hp)d/easyvm-agent
+mv -f easyvm-agent /opt/easyfsmod/bin/easyvm-agent
+chmod 755 /opt/easyfsmod/bin/easyvm-agent
+ls -l /opt/easyfsmod/bin/easyvm-agent
+# SMF manifest -> import now (real root) and enable
+mkdir -p /lib/svc/manifest/site
+cat > /lib/svc/manifest/site/easyvm-agent.xml <<'XML'
 <?xml version="1.0"?>
 <!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
 <service_bundle type="manifest" name="easyvm-agent">
@@ -486,8 +504,14 @@ cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
   </service>
 </service_bundle>
 XML
-sync
-echo SEEDED
+svccfg import /lib/svc/manifest/site/easyvm-agent.xml
+svcadm enable site/easyvm-agent
+sleep 3
+svcs site/easyvm-agent
+# also start directly as a fallback (in case SMF scheduling lags)
+/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d >/var/log/ag-direct.log 2>&1 &
+sleep 2
+echo PHASE2_DONE
 """ % {"hp": http_port, "ap": agent_port}
 
 
