@@ -741,7 +741,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         # NOTE: no ReverseAgentServer here — the Editor appliance channel already uses AGENT_PORT for
         # the worker's agent. We start our own server only in phase 3 (after the worker is gone).
         with Editor(work, fs="illumos-zfs", appliance_disk=worker) as ed:
-            ed.open(target)
+            ed.open(target, format="raw")
             say("worker up; running minimal bootstrap (core + drivers + agent) ...")
             script = _minimal_bootstrap_script(AGENT_PORT, http_port)
             # write the script to the httpdir served to the worker and run it there
