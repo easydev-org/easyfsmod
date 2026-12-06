@@ -654,9 +654,18 @@ def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str) -> str
 set -x
 # the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
-TARGET=$(basename "{tdev}" 2>/dev/null | sed 's/s2$//')
-[ -z "$TARGET" ] && TARGET="{tdev}"
-TARGET=$(echo "$TARGET" | sed 's#^/dev/[rd]*sk/##')
+TARGET="{tdev}"
+if [ -z "$TARGET" ]; then
+  # self-detect: the whole-disk cXtYdZ (has s2) that is NOT the device backing rpool
+  ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
+  for s2 in /dev/dsk/c*t*d*s2; do
+    [ -e "$s2" ] || continue
+    n=$(basename "$s2" | sed 's/s2$//')
+    case "$ROOT" in *"$n"*) continue;; esac
+    TARGET="$n"; break
+  done
+fi
+TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
 echo "TARGET=$TARGET"
 # verify it exists (whole-disk slice 2)
 [ -e /dev/dsk/${TARGET}s2 ] || [ -e /dev/rdsk/${TARGET}s2 ] || echo "WARN target node missing, will try anyway"
@@ -790,8 +799,7 @@ class _QMP:
 
 def build_minimal(work: pathlib.Path) -> pathlib.Path:
     """Bootstrap a minimal Tribblix onto a fresh disk using the published Tribblix disk as the worker.
-    Requires EASYFSMOD_TRIBBLIX_WORKER (path to a bootable Tribblix raw with an autostarting agent)."""
-    from ..agent import ReverseAgentServer
+    Requires EASYFSMOD_TRIBBLIX_WORKER (path to a bootable Tribblix raw)."""
     work = pathlib.Path(work)
     work.mkdir(parents=True, exist_ok=True)
     worker = os.environ.get("EASYFSMOD_TRIBBLIX_WORKER")
@@ -802,81 +810,52 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(agent, httpdir / "easyvm-agent")
     _serve_http(httpdir, http_port)
-
+    (httpdir / "boot.sh").write_text(_minimal_bootstrap_script(AGENT_PORT, http_port, ""))
+    (httpdir / "boot.sh").chmod(0o644)
     target = work / "tribblix-min.raw"
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
+    # Drive the WORKER over its serial console (sendkey) — proven to reach a root shell on this disk.
+    # No dependency on the worker's baked-agent protocol (which differs in op support). QMP is used only
+    # to hot-plug the target disk. This mirrors the ISO-driven approach that already works.
     _accel = os.environ.get("EASYFSMOD_ACCEL", "kvm:tcg")
-    from ..agent import ReverseAgentServer
-    reverse = ReverseAgentServer(AGENT_PORT).start()
+    say("booting worker alone (serial console + QMP) ...")
+    proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel=_accel,
+                            cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
     try:
-        # Boot the worker ALONE with NO xhci/usb (probe-proven stable on Tribblix). xhci+usb-storage for
-        # the target are added at RUNTIME via QMP after the worker's agent is up — putting qemu-xhci on
-        # the boot command line makes Tribblix init crash-loop (signal 9), unlike OmniOS.
-        say("booting worker alone (no boot-time xhci) ...")
-        proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel=_accel,
-                                cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
-        try:
-            say("waiting for worker agent (up to 700s) ...")
-            deadline = time.time() + 700
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise SystemExit("tribblix-min: worker qemu exited (%d)" % proc.returncode)
-                if reverse.healthz():
-                    break
-                con.pump(5)
-            else:
-                con.screendump(work / "shot_worker_timeout.ppm")
-                raise SystemExit("tribblix-min: worker agent never answered within 700s")
-            # A healthz() roundtrip may leave a half-consumed frame on the shared socket (observed as a
-            # protobuf "wire type" error on the first exec). Retry the first exec a few times.
-            ag = reverse.agent()
-            _first = None
-            for _try in range(6):
-                try:
-                    _first = ag.exec("echo WORKER_ALIVE", timeout=30)
-                    break
-                except Exception as _e:  # noqa: BLE001
-                    print("worker exec retry %d: %r" % (_try, _e), flush=True)
-                    import time as _t; _t.sleep(2)
-                    ag = reverse.agent()
-            print("worker sanity:", _first, flush=True)
-            say("worker up; hot-adding target as usb-storage on usb-bus.0 (UHCI) ...")
-            qmp = _QMP(work / "qmp.sock")
-            target_str = str(target)
-            qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": target_str})
-            qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "usb-bus.0", "drive": "hpt", "id": "usb-hpt"})
-            # find the newly-added cXtYdZ (not the worker root) after devfsadm
-            code, out = ag.exec(
-                "devfsadm 2>/dev/null; sleep 4; for s in /dev/dsk/c*t*d*s2; do echo $s; done", timeout=120)
-            print("guest disks after hotplug:\n" + out, flush=True)
-            c0, o0 = ag.exec(
-                "zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1", timeout=60)
-            rootdev = o0.strip(); print("worker root dev:", rootdev, flush=True)
-            import re as _re
-            tdev=""
-            for m in _re.finditer(r"(c\d+t\d+d\d+)", out):
-                if m.group(1) not in rootdev: tdev=m.group(1); break
-            say("target device = %s" % tdev)
-            script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
-            (httpdir / "boot.sh").write_text(script)
-            code, out = ag.exec(
-                "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
-                timeout=3600)
-            print("== bootstrap output ==\n" + out[-5000:], flush=True)
-            print("rc=%d" % code, flush=True)
-            try: ag.shutdown()
-            except Exception: pass
-            try: proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.terminate(); proc.wait(timeout=30)
-        finally:
-            logw.close()
-            try: con.mon.close()
-            except Exception: pass
+        say("waiting for worker login prompt (~110s) ...")
+        con.pump(115)
+        con.dbgshot(work, "w1_boot")
+        # login root / tribblix
+        for _ in range(4):
+            con.keys("\r"); con.pump(1)
+        con.keys("root\r"); con.pump(3)
+        con.keys("tribblix\r"); con.pump(6)
+        con.dbgshot(work, "w2_login")
+        # hot-add the target as usb-storage on the UHCI bus via QMP
+        say("hot-adding target via QMP (usb-bus.0) ...")
+        qmp = _QMP(work / "qmp.sock")
+        qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": str(target)})
+        qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "usb-bus.0", "drive": "hpt", "id": "usb-hpt"})
+        import time as _t; _t.sleep(4)
+        # find the new disk in the guest via sendkey, and run the bootstrap script (served over HTTP).
+        # The hot-added USB disk shows as a new cXtYdZ; pick the one not backing rpool.
+        find = ("cd /tmp; rm -f boot.sh; wget http://10.0.2.2:%d/boot.sh; "
+                "ROOT=$(zpool status -P rpool | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1); "
+                "echo ROOT=$ROOT; "
+                "for s in /dev/dsk/c*t*d*s2; do echo DISK $s; done\r" % http_port)
+        con.keys(find); con.pump(6)
+        con.dbgshot(work, "w3_disks")
+        # We still need the target device name for the script; pass it via env discovery INSIDE boot.sh
+        # (boot.sh already normalises; here we just run it, it self-detects the non-root disk).
+        con.keys("sh /tmp/boot.sh\r")
+        say("running bootstrap in worker (install core+drivers+agent, up to ~30 min) ...")
+        con.pump(1700)
+        con.dbgshot(work, "w4_installed")
     finally:
-        try: reverse.close()
+        logw.close()
+        try: con.mon.close()
         except Exception: pass
 
     # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
