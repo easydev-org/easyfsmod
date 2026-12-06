@@ -719,9 +719,11 @@ mkdir -p /a/opt/easyfsmod/bin /a/var/log /a/lib/svc/manifest/site
 chmod 755 /a/opt/easyfsmod/bin/easyvm-agent
 cat > /a/opt/easyfsmod/bin/agent-up.sh <<'SH'
 #!/sbin/sh
-# Bring vioif0 up with a STATIC address (qemu user-net 10.0.2.x). nwamd/DHCP under the illumos appliance
-# is unreliable, so we do it explicitly here; then exec the agent on the v2 reverse channel.
-/sbin/ifconfig vioif0 plumb 2>/dev/null || true
+# MEASURED: the installed Tribblix runs NWAM which leaves vioif0 addressless. Disable NWAM, enable the
+# classic network/physical:default, then ipadm applies a STATIC 10.0.2.15/24 (qemu user-net). Only then
+# does the agent's -connect 10.0.2.2 work. Idempotent.
+/usr/sbin/svcadm disable -s network/physical:nwam 2>/dev/null || true
+/usr/sbin/svcadm enable -s network/physical:default 2>/dev/null || true
 /sbin/ipadm create-if vioif0 2>/dev/null || true
 /sbin/ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
 /sbin/route add default 10.0.2.2 2>/dev/null || true
@@ -749,9 +751,10 @@ cat > /a/lib/svc/manifest/site/easyvm-agent.xml <<'XML'
 </service_bundle>
 XML
 
-# persistent network so cold boot autostarts the agent
-echo dhcp > /a/etc/hostname.vioif0 2>/dev/null || true
+# persistent network: NWAM off, classic default on, static 10.0.2.15 (ipadm persists in ipadm.conf)
+rm -f /a/etc/hostname.vioif0 2>/dev/null || true
 echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
+ln -sf /dev/null /a/etc/svc/profile/site/sc_nwam.xml 2>/dev/null || true
 
 # configure devices + boot loader
 /a/usr/sbin/devfsadm -r /a 2>&1 | tail -3
@@ -853,18 +856,17 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
         qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": str(target)})
         qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "usb-bus.0", "drive": "hpt", "id": "usb-hpt"})
         import time as _t; _t.sleep(4)
-        # Bring up networking explicitly (network/IP is unreliable at boot: vioif0 gets no address,
-        # ipfilter/nwamd go to maintenance). Static 10.0.2.15 on vioif0 so wget can reach the host.
+        # MEASURED (local KVM screenshot): the installed Tribblix runs NWAM which leaves vioif0 with NO
+        # address. Disabling NWAM + enabling the classic network/physical:default makes ipadm apply the
+        # persisted static 10.0.2.15/24 on vioif0, then ping 10.0.2.2 works. This is what unblocks wget.
         netsetup = [
-            "svcadm disable -t network/physical network/ipfilter network/ip-interface-management 2>/dev/null",
-            "svcadm disable -t network/nwam 2>/dev/null",
-            "ifconfig vioif0 plumb",
-            "ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up",
-            "route add default 10.0.2.2",
+            "svcadm disable -s network/physical:nwam",
+            "svcadm enable -s network/physical:default",
+            "ipadm show-addr",
             "ping -c1 10.0.2.2",
         ]
         for line in netsetup:
-            con.keys(line + "\r"); con.pump(2)
+            con.keys(line + "\r"); con.pump(5)
         con.dbgshot(work, "w2b_net")
         # find the new disk in the guest via sendkey, and run the bootstrap script (served over HTTP).
         # The hot-added USB disk shows as a new cXtYdZ; pick the one not backing rpool.
