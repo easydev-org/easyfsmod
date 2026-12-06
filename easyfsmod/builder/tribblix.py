@@ -679,7 +679,7 @@ set -x
 ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
 echo "ROOT=$ROOT"
 devfsadm 2>/dev/null || true
-TARGET="{tdev}"
+TARGET="%(tdev)s"
 made=""
 if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
