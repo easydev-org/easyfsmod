@@ -1,0 +1,105 @@
+name: tribblix-min-probe
+
+# TEMP: isolate WHY the worker (published Tribblix disk) init-crash-loops in the worker qemu branch.
+# Boot the SAME disk 4 ways, screendump each after ~75s. One variant is the known-good boot_from_disk
+# path; we add qemu-xhci / change drive id incrementally to find the culprit.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖 + KVM
+        run: |
+          set -eu
+          sudo chmod 666 /dev/kvm || true
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf zstd curl netpbm
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+      - name: 拉 worker
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          mkdir -p /tmp/worker
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          from easyvm.oci import Registry
+          d = pathlib.Path("/tmp/worker")
+          reg = Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
+          got = pathlib.Path(reg.pull("easyfsmod-tribblix-disk", d/"worker.raw.zst"))
+          t = d/"worker.raw"
+          if open(got,"rb").read(4)==b"\x28\xb5\x2f\xfd":
+              subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(t)],check=True); got.unlink(missing_ok=True)
+          elif got!=t: got.rename(t)
+          print("worker:", t, t.stat().st_size>>20, "MiB")
+          PY
+      - name: 4 种启动变体截图
+        run: |
+          set -eu
+          cd /tmp/worker
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd VARS.fd
+          CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+          W=/tmp/worker/worker.raw
+          run() {
+            local tag="$1"; shift
+            qemu-img create -f raw t.qcow2 1 2>/dev/null >/dev/null || true
+            rm -f mon.sock ser.sock
+            qemu-system-x86_64 -machine q35,accel=kvm:tcg,vmport=off -cpu host -smp 2 -m 2048 \
+              -vga std -usb -device usb-kbd \
+              -drive if=pflash,format=raw,readonly=on,file=$CODE \
+              -drive if=pflash,format=raw,file=VARS.fd \
+              "$@" \
+              -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+              -serial unix:ser.sock,server=on,wait=off \
+              -monitor unix:mon.sock,server=on,wait=off \
+              -display none -no-reboot >/dev/null 2>&1 &
+            local pid=$!
+            python3 - "$pid" "$tag" <<'PY'
+import socket,time,os,sys
+pid=int(sys.argv[1]); tag=sys.argv[2]
+def conn(p,t=60):
+  for _ in range(t*2):
+    if os.path.exists(p):
+      try:
+        s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(p); return s
+      except OSError: pass
+    time.sleep(0.5)
+  return None
+mon=conn("mon.sock")
+time.sleep(78)
+try:
+  mon.sendall(b"screendump /tmp/worker/%s.ppm\n"%tag.encode()); time.sleep(2)
+  try: mon.recv(65536)
+  except: pass
+except Exception as e: print("dump err",e)
+try: os.kill(pid,15)
+except: pass
+print("done",tag)
+PY
+            sleep 3
+          }
+          # V1 known-good boot_from_disk args
+          run v1_good      -drive file=$W,if=none,format=raw,id=hd -device virtio-blk-pci,drive=hd,bootindex=0
+          # V2 good + qemu-xhci
+          run v2_xhci      -drive file=$W,if=none,format=raw,id=hd -device virtio-blk-pci,drive=hd,bootindex=0 -device qemu-xhci,id=xhci
+          # V3 worker branch (id=wk + xhci)
+          run v3_wk_xhci   -drive file=$W,if=none,format=raw,id=wk -device virtio-blk-pci,drive=wk,bootindex=0 -device qemu-xhci,id=xhci
+          # V4 worker branch but id=hd (isolate id name)
+          run v4_wk_hd     -drive file=$W,if=none,format=raw,id=hd -device virtio-blk-pci,drive=hd,bootindex=0 -device qemu-xhci,id=xhci
+          for t in v1_good v2_xhci v3_wk_xhci v4_wk_hd; do [ -f $t.ppm ] && pnmtojpeg $t.ppm > $t.jpg 2>/dev/null || true; done
+          ls -la *.jpg
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: min-probe
+          path: |
+            /tmp/worker/v*.jpg
+          if-no-files-found: ignore
