@@ -375,20 +375,20 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
             con.keys("cd /tmp; rm -f phase2.sh; wget %s\r" % url); con.pump(4)
             con.keys("sh phase2.sh\r"); con.pump(10)
             con.dbgshot(work, "05c_phase2_ran")
-            # poll for the reverse connection
+            # poll for the reverse connection (this boot had phase2.sh configure things)
             deadline = time.time() + 600
             while time.time() < deadline:
                 if proc.poll() is not None:
                     raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
                 if reverse.healthz():
-                    say("agent connected (v2 reverse channel)")
+                    say("agent connected (phase-2 config boot)")
                     break
                 con.pump(5)
             else:
                 con.dbgshot(work, "06_boot_timeout")
-                tail = (work / "console_boot.log").read_text(errors="replace")[-2000:]
-                raise SystemExit("tribblix: agent never dialed back within 600s\n%s" % tail)
-            con.dbgshot(work, "06_agent_up")
+                raise SystemExit("tribblix: agent never dialed back within 600s (phase2)")
+            # power this VM off cleanly, then COLD BOOT to prove autostart (network + agent with no
+            # manual steps — this is what makes the disk usable as an appliance / bootstrap worker).
             try: reverse.agent().shutdown()
             except Exception: pass
             try: proc.wait(timeout=120)
@@ -398,6 +398,31 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
                 except subprocess.TimeoutExpired: proc.kill()
         finally:
             log2.close()
+
+        # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
+        say("PHASE 3: cold boot installed disk, verify agent autostarts")
+        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        try:
+            deadline = time.time() + 600
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix: phase3 qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    say("AUTOSTART OK: agent connected on cold boot with no manual input")
+                    break
+                con.pump(5)
+            else:
+                con.dbgshot(work, "07_autostart_failed")
+                raise SystemExit("tribblix: agent did NOT autostart on cold boot within 600s")
+            try: reverse.agent().shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired: proc.kill()
+        finally:
+            log3.close()
     finally:
         try: reverse.close()
         except Exception: pass
@@ -516,11 +541,26 @@ cat > /lib/svc/manifest/site/easyvm-agent.xml <<'XML'
 XML
 svccfg import /lib/svc/manifest/site/easyvm-agent.xml
 svcadm enable site/easyvm-agent
-sleep 3
-svcs site/easyvm-agent
-# also start directly as a fallback (in case SMF scheduling lags)
-/opt/easyfsmod/bin/easyvm-agent -connect 10.0.2.2:%(ap)d >/var/log/ag-direct.log 2>&1 &
-sleep 2
+
+# ---- PERSIST the network so a COLD reboot brings it up automatically (this was the missing piece:
+# runtime ipadm worked but the config wasn't guaranteed to survive reboot). ipadm configs persist in
+# /etc/ipadm/ipadm.conf; ensure the services that apply them at boot are enabled. ----
+svcadm enable network/physical:default
+svcadm enable network/ip-interface-management:default
+svcadm enable network/routing-setup:default 2>/dev/null || true
+ipadm create-if vioif0 2>/dev/null || true
+ipadm create-addr -T dhcp vioif0/v4 2>/dev/null || ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null || true
+# persist a default route fallback for the static case
+echo 10.0.2.2 > /etc/defaultrouter 2>/dev/null || true
+ipadm show-addr 2>&1 | head
+svcs site/easyvm-agent network/physical:default
+
+# start the agent now (SMF may need a refresh); do NOT rely on a bare background direct-launch — we
+# want the SMF path validated. Refresh+enable, then give it a moment.
+svcadm refresh site/easyvm-agent 2>/dev/null || true
+svcadm enable site/easyvm-agent 2>/dev/null || true
+sleep 5
+svcs -x site/easyvm-agent 2>&1 | head
 echo PHASE2_DONE
 """ % {"hp": http_port, "ap": agent_port}
 
