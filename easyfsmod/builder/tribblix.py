@@ -746,11 +746,14 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
             script = _minimal_bootstrap_script(AGENT_PORT, http_port)
             # write the script to the httpdir served to the worker and run it there
             (httpdir / "boot.sh").write_text(script)
-            code, out = ed.run(
-                "cd /tmp; rm -f boot.sh; "
-                "(/usr/bin/curl -fsSL http://10.0.2.2:%d/boot.sh -o boot.sh || /usr/bin/wget http://10.0.2.2:%d/boot.sh -O boot.sh); "
-                "sh boot.sh" % (http_port, http_port),
-                timeout=3600)
+            # sanity: does the worker agent exec at all?
+            c0, o0 = ed.run("echo WORKER_ALIVE", timeout=60)
+            print("worker sanity: rc=%d out=%r" % (c0, o0[:200]), flush=True)
+            # fetch boot.sh then run it (separate simple commands)
+            c1, o1 = ed.run("cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh" % http_port,
+                            timeout=120)
+            print("fetch boot.sh: rc=%d out=%r" % (c1, o1[-400:]), flush=True)
+            code, out = ed.run("sh /tmp/boot.sh", timeout=3600)
             print("== bootstrap output ==\n" + out[-4000:], flush=True)
             print("rc=%d" % code, flush=True)
             # NOTE: ed.close detaches/does not poweroff in this mode; we just need the disk written.
