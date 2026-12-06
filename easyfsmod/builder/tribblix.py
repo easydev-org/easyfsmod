@@ -829,7 +829,19 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
             else:
                 con.screendump(work / "shot_worker_timeout.ppm")
                 raise SystemExit("tribblix-min: worker agent never answered within 700s")
+            # A healthz() roundtrip may leave a half-consumed frame on the shared socket (observed as a
+            # protobuf "wire type" error on the first exec). Retry the first exec a few times.
             ag = reverse.agent()
+            _first = None
+            for _try in range(6):
+                try:
+                    _first = ag.exec("echo WORKER_ALIVE", timeout=30)
+                    break
+                except Exception as _e:  # noqa: BLE001
+                    print("worker exec retry %d: %r" % (_try, _e), flush=True)
+                    import time as _t; _t.sleep(2)
+                    ag = reverse.agent()
+            print("worker sanity:", _first, flush=True)
             say("worker up; hot-adding target as usb-storage on usb-bus.0 (UHCI) ...")
             qmp = _QMP(work / "qmp.sock")
             target_str = str(target)
