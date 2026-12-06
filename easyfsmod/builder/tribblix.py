@@ -633,6 +633,16 @@ def _serve_http(root: pathlib.Path, port: int) -> None:
                 pass
             return super().do_GET()
 
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n)
+                name = (self.path.strip("/").replace("/", "_") or "upload") + ".txt"
+                (root / name).write_bytes(body)
+            except Exception:  # noqa: BLE001
+                pass
+            self.send_response(200); self.end_headers()
+
     httpd = socketserver.TCPServer(("0.0.0.0", port), H)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     say("serving agent at :%d (guest sees 10.0.2.2:%d)" % (port, port))
@@ -671,6 +681,7 @@ def _minimal_bootstrap_script(agent_port: int, http_port: int, tdev: str, src: s
     loader. The target is a second virtio disk in the worker VM (not c1t0d0 = the worker's own root)."""
     extras = " ".join(MINIMAL_EXTRA_PKGS)
     return r"""#!/bin/sh
+exec >/tmp/bootlog 2>&1
 set -x
 # the hot-attached target device, passed from the host (e.g. /dev/rdsk/c2t0d0 or a cXtYdZ name).
 # Normalise to the bare cXtYdZ name used by zpool/prtvtoc.
@@ -788,6 +799,8 @@ EOF
 /sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
 sync
 echo BOOTSTRAP_DONE
+# report the transcript to the host so disk-selection + install errors are visible
+curl -s -X POST --data-binary @/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/bootlog http://10.0.2.2:%(hp)d/bootlog 2>/dev/null || true
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
        "srcflag": ("-s %s " % src) if src else ""}
 
