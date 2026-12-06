@@ -459,9 +459,9 @@ echo "TARGET=$TARGET BEST=$BEST"
 [ -z "$TARGET" ] && { echo NO_TARGET; exit 1; }
 
 cd /root
-# SMALL swap (64m) instead of the default 2g: the 2g swap zvol is 2G of laid-down data that bloats
-# the raw image (zstd can't shrink ZFS-committed blocks). 64m keeps swap working but tiny.
-./live_install.sh -G "$TARGET" -s 64m > /tmp/setup.log 2>&1
+# Small swap (64m). NOTE: `-s 64m` (space) broke the getopts path; `-s64m` (attached) is the ksh
+# getopts-friendly form. The default 2g swap zvol is the main laid-down bloat we are removing.
+./live_install.sh -G "$TARGET" -s64m > /tmp/setup.log 2>&1
 echo "INSTALL_RC=$?" 
 tail -6 /tmp/setup.log
 
