@@ -242,9 +242,11 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     if worker is not None:
         # worker boots ALONE (bootindex 0) from its own virtio disk; a qemu-xhci controller is present so
         # the target can be HOT-ADDED as usb-storage after boot (attaching it at boot crash-loops init).
+        # boot the worker ALONE with NO usb/xhci (probe-proven stable); xhci is added at RUNTIME via
+        # QMP after boot, because putting qemu-xhci on the boot command line makes Tribblix's init
+        # crash-loop (signal 9). OmniOS tolerates boot-time xhci; Tribblix does not.
         cmd += ["-drive", "file=%s,if=none,format=raw,id=wk" % worker,
-                "-device", "virtio-blk-pci,drive=wk,bootindex=0",
-                "-usb", "-device", "qemu-xhci,id=xhci"]
+                "-device", "virtio-blk-pci,drive=wk,bootindex=0"]
     elif boot_from_disk:
         cmd += ["-drive", "file=%s,if=none,format=raw,id=hd" % target,
                 "-device", "virtio-blk-pci,drive=hd,bootindex=0"]
@@ -800,21 +802,66 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     if not target.exists():
         subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
 
-    # Use Editor(hotplug=True) — the EXACT path that is 5/5 green for OmniOS/illumos hotplug: the
-    # worker boots on q35 + qemu-xhci with its own disk; the target is hot-added as usb-storage.
-    from .. import Editor
-    os.environ["EASYFSMOD_AGENT_TIMEOUT"] = os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "720")
-    with Editor(work, fs="illumos-zfs", appliance_disk=worker, hotplug=True) as ed:
-        ed.open(str(target), format="raw")     # hot-add target, discover its guest device
-        tdev = ed._device
-        say("worker up; target hot-attached as %s; installing core+drivers+agent ..." % tdev)
-        script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
-        (httpdir / "boot.sh").write_text(script)
-        code, out = ed.run(
-            "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
-            timeout=3600)
-        print("== bootstrap output ==\n" + out[-5000:], flush=True)
-        print("rc=%d" % code, flush=True)
+    from ..agent import ReverseAgentServer
+    reverse = ReverseAgentServer(AGENT_PORT).start()
+    try:
+        # Boot the worker ALONE with NO xhci/usb (probe-proven stable on Tribblix). xhci+usb-storage for
+        # the target are added at RUNTIME via QMP after the worker's agent is up — putting qemu-xhci on
+        # the boot command line makes Tribblix init crash-loop (signal 9), unlike OmniOS.
+        say("booting worker alone (no boot-time xhci) ...")
+        proc, con, logw = _qemu(work, None, None, boot_from_disk=False, accel="kvm:tcg",
+                                cpu=os.environ.get("EASYFSMOD_CPU", "host"), worker=worker)
+        try:
+            say("waiting for worker agent (up to 700s) ...")
+            deadline = time.time() + 700
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise SystemExit("tribblix-min: worker qemu exited (%d)" % proc.returncode)
+                if reverse.healthz():
+                    break
+                con.pump(5)
+            else:
+                con.screendump(work / "shot_worker_timeout.ppm")
+                raise SystemExit("tribblix-min: worker agent never answered within 700s")
+            ag = reverse.agent()
+            say("worker up; adding xhci + usb-storage at runtime via QMP ...")
+            qmp = _QMP(work / "qmp.sock")
+            qmp.cmd("device_add", **{"driver": "qemu-xhci", "id": "xhci"})
+            import time as _t; _t.sleep(2)
+            target_str = str(target)
+            qmp.cmd("blockdev-add", **{"driver": "file", "node-name": "hpt", "filename": target_str})
+            qmp.cmd("device_add", **{"driver": "usb-storage", "bus": "xhci.0", "drive": "hpt", "id": "usb-hpt"})
+            # find the newly-added cXtYdZ (not the worker root) after devfsadm
+            code, out = ag.exec(
+                "devfsadm 2>/dev/null; sleep 4; for s in /dev/dsk/c*t*d*s2; do echo $s; done", timeout=120)
+            print("guest disks after hotplug:\n" + out, flush=True)
+            c0, o0 = ag.exec(
+                "zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1", timeout=60)
+            rootdev = o0.strip(); print("worker root dev:", rootdev, flush=True)
+            import re as _re
+            tdev=""
+            for m in _re.finditer(r"(c\d+t\d+d\d+)", out):
+                if m.group(1) not in rootdev: tdev=m.group(1); break
+            say("target device = %s" % tdev)
+            script = _minimal_bootstrap_script(AGENT_PORT, http_port, tdev)
+            (httpdir / "boot.sh").write_text(script)
+            code, out = ag.exec(
+                "cd /tmp && rm -f boot.sh && wget http://10.0.2.2:%d/boot.sh && sh /tmp/boot.sh" % http_port,
+                timeout=3600)
+            print("== bootstrap output ==\n" + out[-5000:], flush=True)
+            print("rc=%d" % code, flush=True)
+            try: ag.shutdown()
+            except Exception: pass
+            try: proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                proc.terminate(); proc.wait(timeout=30)
+        finally:
+            logw.close()
+            try: con.mon.close()
+            except Exception: pass
+    finally:
+        try: reverse.close()
+        except Exception: pass
 
     # ---- phase 3: boot the NEW minimal disk standalone, verify agent autostarts ----
     say("PHASE 3: boot lightweight disk alone, verify agent autostart")
