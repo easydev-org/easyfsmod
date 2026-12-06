@@ -693,46 +693,58 @@ set -x
 # on (MEASURED: worker root=c1t0d0 and a few phantom cXtYdZ exist that are NOT usable whole disks).
 ROOT=$(zpool status -P rpool 2>/dev/null | awk '/c[0-9]+t[0-9]+d[0-9]+/{print $1}' | head -1)
 echo "ROOT=$ROOT"
-devfsadm 2>/dev/null || true
+/usr/sbin/devfsadm 2>/dev/null || true
+# ---- EARLY DIAGNOSTIC: capture disk enumeration and POST it to the host immediately ----
+DIAG=/tmp/diag.txt
+{
+  echo "PATH=$PATH"
+  echo "== iostat -En ==";   /usr/bin/iostat -En 2>&1
+  echo "== format ==";       /usr/sbin/format </dev/null 2>&1 | head -50
+  echo "== ls /dev/dsk ==";  /usr/bin/ls -l /dev/dsk 2>&1
+  echo "== ls /dev/rdsk =="; /usr/bin/ls -l /dev/rdsk 2>&1 | head -60
+  echo "== df ==";           /usr/bin/df -h 2>&1
+} > $DIAG 2>&1
+/usr/bin/curl -s -X POST --data-binary @$DIAG "http://10.0.2.2:%(hp)d/diag-early" >/dev/null 2>&1 || /usr/bin/wget -q -O /dev/null --post-file=$DIAG "http://10.0.2.2:%(hp)d/diag-early" 2>/dev/null || true
+cat $DIAG
 TARGET="%(tdev)s"
 made=""
 if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
-  zpool create -f -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
+  /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
   # The 8G virtio target is an UNLABELED raw disk: it has NO /dev/dsk/*s2 slice node (a slice node
-  # only appears after a disklabel exists). `iostat -En` enumerates WHOLE disks (cXtYdZ) regardless of
-  # labels and reports an exact Size in bytes, so it is the reliable source. Pick the largest whole
-  # disk > 2 GiB that is NOT the running root and NOT the ~0.4G install CD.
-  IO=$(iostat -En 2>/dev/null)
-  # report the raw scan to the host over the (proven-working) HTTP channel as a file upload.
-  printf '%%s\n' "$IO" > /tmp/iostat.txt 2>/dev/null
-  { curl -s -X POST --data-binary @/tmp/iostat.txt "http://10.0.2.2:%(hp)d/diag-io" >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/iostat.txt "http://10.0.2.2:%(hp)d/diag-io" 2>/dev/null; } || true
-  ls -l /dev/dsk > /tmp/lsdsk.txt 2>/dev/null
-  { curl -s -X POST --data-binary @/tmp/lsdsk.txt "http://10.0.2.2:%(hp)d/diag-dsk" >/dev/null 2>&1 || wget -q -O /dev/null --post-file=/tmp/lsdsk.txt "http://10.0.2.2:%(hp)d/diag-dsk" 2>/dev/null; } || true
-  echo "== iostat -En =="; printf '%%s\n' "$IO"
-  # Build "name size" pairs: each device block has a path line then a "Size: <N bytes>" line.
+  # only appears after a disklabel exists). Enumerate WHOLE disks via `iostat -En` (reports exact
+  # byte Size regardless of labels) and ALSO via `format` (lists capacity for unlabeled disks).
+  # Pick the largest whole disk > 2 GiB that is NOT the running root and NOT the ~0.4G install CD.
+  IO=$(/usr/bin/iostat -En 2>/dev/null)
   CANDS=$(printf '%%s\n' "$IO" | awk '
     { d=$1; sub(/.*\//,"",d); if (d ~ /^c[0-9]+t[0-9]+d[0-9]+$/) dev=d }
     /Size:/ { if (dev != "") { s=$0; sub(/.*</,"",s); sub(/[^0-9].*/,"",s); if (s+0 > 0) print dev, s; dev="" } }
   ')
-  echo "== candidates =="; printf '%%s\n' "$CANDS"
+  echo "== candidates from iostat =="; printf '%%s\n' "$CANDS"
   for pair in $CANDS; do
     n=$(echo "$pair" | awk '{print $1}'); szr=$(echo "$pair" | awk '{print $2}')
     case "$n" in *s[0-9]*) n=$(echo "$n" | sed 's/s[0-9]*$//');; esac
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
     echo "cand $n size=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
-      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
   done
-  # last resort: try each candidate blindly (zpool create on CD/ramdisk fails harmlessly)
+  # fallback: `format` for disks iostat might miss; use capacity from the "<...>" description
   if [ -z "$made" ]; then
-    for pair in $CANDS; do
-      n=$(echo "$pair" | awk '{print $1}')
-      case "$n" in *s[0-9]*) n=$(echo "$n" | sed 's/s[0-9]*$//');; esac
+    for n in $(/usr/sbin/format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
       case "$ROOT" in *"$n"*) continue;; esac
-      if zpool create -f -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-format $n"; break; fi
+    done
+  fi
+  # last resort: blindly try every cXtYdZ with an s2 or s0 node (zpool create on CD/ramdisk fails harmlessly)
+  if [ -z "$made" ]; then
+    for d in /dev/dsk/c*t*d*s2 /dev/dsk/c*t*d*s0; do
+      [ -e "$d" ] || continue
+      n=$(basename "$d" | sed 's/s[0-9]*$//')
+      case "$ROOT" in *"$n"*) continue;; esac
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
     done
   fi
 fi
