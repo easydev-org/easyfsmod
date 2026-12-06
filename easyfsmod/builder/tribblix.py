@@ -338,6 +338,12 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
             # network is already up in the live image (vioif gets DHCP); fetch with plain wget
             # (default saves to ./setup.sh) — NO -O, NO uppercase PATH, to dodge sendkey quirks.
             steps = [
+                # live env may also leave vioif0 addressless (nwam). Configure it first, then wget.
+                "svcadm disable network/physical:nwam 2>/dev/null",
+                "ifconfig vioif0 plumb 2>/dev/null; ifconfig vioif0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null",
+                "ipadm create-if vioif0 2>/dev/null; ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4 2>/dev/null",
+                "route add default 10.0.2.2 2>/dev/null",
+                "ping -c1 10.0.2.2",
                 "cd /tmp",
                 "rm -f setup.sh",
                 "wget %s" % url,
