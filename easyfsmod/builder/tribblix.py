@@ -759,7 +759,8 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
                     break
                 con.pump(5)
             else:
-                raise SystemExit("tribblix-min: worker agent never answered within 600s")
+                con.screendump(work / "shot_worker_timeout.ppm")
+                raise SystemExit("tribblix-min: worker agent never answered within 600s (see shot_worker_timeout)")
             ag = reverse.agent()
             script = _minimal_bootstrap_script(AGENT_PORT, http_port)
             (httpdir / "boot.sh").write_text(script)
