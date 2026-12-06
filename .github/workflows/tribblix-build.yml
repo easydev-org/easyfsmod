@@ -104,6 +104,7 @@ jobs:
             img-tribblix/console*.log
             img-tribblix/http/bootlog.txt
             img-tribblix/http/diag-early.txt
+            img-tribblix/http/diag-install.txt
             img-tribblix/http/diag-io.txt
             img-tribblix/http/diag-dsk.txt
             img-tribblix/http/.reqlog

@@ -767,12 +767,32 @@ zpool set bootfs=rpool2/ROOT/tribblix rpool2
 mkdir -p /a/var/sadm/pkg /a/export
 zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
 
-echo "== installing core-tribblix =="
-/usr/lib/zap/install-overlay %(srcflag)s-R /a core-tribblix 2>&1 | tail -8
-echo "== installing minimal kernel/drivers =="
-/usr/lib/zap/install-pkg %(srcflag)s-R /a %(extras)s 2>&1 | tail -8
+# install-overlay/-pkg operate on ${ALTROOT} but read the zap repo CONFIG + catalogs from
+# ${ALTROOT}/etc/zap and ${ALTROOT}/var/zap. An EMPTY /a has neither, so `get-version`/`resolve-alias`
+# return nothing and every package is silently skipped (setup "finishes" in seconds, target stays 5M).
+# Seed those from the live system first, then install core-tribblix + the minimal driver/kernel set.
+mkdir -p /a/etc /a/var
+cp -a /etc/zap /a/etc/zap 2>/dev/null || cp -r /etc/zap /a/etc/zap 2>/dev/null || true
+mkdir -p /a/var/zap
+cp -a /var/zap/. /a/var/zap/ 2>/dev/null || true
+mkdir -p /a/var/sadm/pkg /a/var/sadm/overlays
+cp -a /var/sadm/overlays/. /a/var/sadm/overlays/ 2>/dev/null || true
+echo "== /a/etc/zap =="; ls /a/etc/zap 2>&1
+echo "== /a/var/zap =="; ls /a/var/zap 2>&1
+echo "== install-overlay availability (live) =="; ls -l /var/sadm/overlays/core-tribblix.* 2>&1
 
-echo "== installed pkg count =="; ls /a/var/sadm/pkg 2>/dev/null | wc -l
+echo "== installing core-tribblix ==" 
+{
+/usr/lib/zap/install-overlay -R /a core-tribblix 2>&1
+echo "core-tribblix rc=$?"
+echo "== packages after core =="; /usr/bin/ls /a/var/sadm/pkg 2>/dev/null | /usr/bin/wc -l
+echo "== installing minimal kernel/drivers =="
+/usr/lib/zap/install-pkg -R /a %(extras)s 2>&1
+echo "extras rc=$?"
+echo "== /a size after install =="; /usr/bin/du -sh /a 2>/dev/null
+} > /tmp/inst.log 2>&1
+/usr/bin/curl -s -X POST --data-binary @/tmp/inst.log "http://10.0.2.2:%(hp)d/diag-install" >/dev/null 2>&1 || true
+/usr/bin/cat /tmp/inst.log
 echo "== /a size =="; du -sh /a 2>/dev/null
 
 # extra dirs the boot needs (mirror live_install)
