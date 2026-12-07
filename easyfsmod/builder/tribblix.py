@@ -235,8 +235,11 @@ def _require_kvm(accel: str) -> None:
                              % (accel, kvm, _os.getuid()))
 
 
-def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
-    """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target)."""
+def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None, uefi=True):
+    """Start a QEMU with monitor+serial sockets. boot_from_disk=True omits the CD (boots target).
+    uefi=False uses legacy SeaBIOS instead of OVMF: a disk installed by `zpool create -B` + bootadm
+    has gptzfsboot (legacy BIOS) but NO FAT ESP, so OVMF/UEFI cannot boot it. Boot such disks with
+    SeaBIOS. (The install media itself IS UEFI-bootable via efiboot.img, so phase 1 keeps uefi=True.)"""
     _require_kvm(accel)
     mon_path = work / "mon.sock"; ser_path = work / "ser.sock"
     for pth in (mon_path, ser_path, work / "qmp.sock"):
@@ -245,14 +248,15 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None):
     ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
     ovmf_vars_env = os.environ.get("EASYFSMOD_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
     ovmf_vars = work / "OVMF_VARS.fd"
-    if not ovmf_vars.exists():
-        shutil.copy2(ovmf_vars_env, ovmf_vars)
     cmd = ["qemu-system-x86_64",
            "-machine", "q35,accel=%s,vmport=off" % accel,
            "-cpu", cpu, "-smp", "2", "-m", "2048",
-           "-vga", "std", "-usb", "-device", "usb-kbd",
-           "-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
-           "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars]
+           "-vga", "std", "-usb", "-device", "usb-kbd"]
+    if uefi:
+        if not ovmf_vars.exists():
+            shutil.copy2(ovmf_vars_env, ovmf_vars)
+        cmd += ["-drive", "if=pflash,format=raw,readonly=on,file=%s" % ovmf_code,
+                "-drive", "if=pflash,format=raw,file=%s" % ovmf_vars]
     if worker is not None:
         # worker boots ALONE (bootindex 0) from its own virtio disk; a qemu-xhci controller is present so
         # the target can be HOT-ADDED as usb-storage after boot (attaching it at boot crash-loops init).
@@ -393,7 +397,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
 
         # ============ PHASE 2: boot from installed disk, wait for agent ============
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
-        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=False)
         try:
             # wait for the installed system to finish booting (login prompt ~60-90s). Snapshot early so
             # we can SEE a kernel panic / "aborting" / reboot if the installed disk fails to boot.
@@ -451,7 +455,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
 
         # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
         say("PHASE 3: cold boot installed disk, verify agent autostarts")
-        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=False)
         try:
             deadline = time.time() + 600
             while time.time() < deadline:
