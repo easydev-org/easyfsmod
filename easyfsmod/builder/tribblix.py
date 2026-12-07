@@ -911,7 +911,19 @@ echo 10.0.2.2 > /a/etc/defaultrouter 2>/dev/null || true
 ln -sf /dev/null /a/etc/svc/profile/site/sc_nwam.xml 2>/dev/null || true
 
 # configure devices + boot loader
-[ -x /a/usr/sbin/devfsadm ] && /a/usr/sbin/devfsadm -r /a 2>&1 | tail -3 || echo "no devfsadm in target (ok)"
+# core-tribblix alone does NOT bring the device-enumeration config that the kernel needs at boot:
+# /etc/name_to_major (and driver_aliases / minor_perm / driver_classes) are produced by the base
+# system / devfsadm. Without /etc/name_to_major the kernel PANICS on boot:
+#   read_binding_file: /etc/name_to_major file not found
+# Seed them from the live system (live_install.sh effectively does this via its full cpio copy).
+for f in name_to_major driver_aliases minor_perm driver_classes path_to_inst mach dacf.conf \
+         system name_to_sysnum vfstab inittab; do
+  if [ -e "/a/etc/$f" ]; then :; elif [ -e "/etc/$f" ]; then cp -p "/etc/$f" "/a/etc/$f" 2>/dev/null && echo "seeded /a/etc/$f"; fi
+done
+# devfsadm in the target regenerates device nodes + confirms name_to_major; run it if present, else
+# at least verify the file the kernel needs exists.
+if [ -x /a/usr/sbin/devfsadm ]; then /a/usr/sbin/devfsadm -r /a 2>&1 | tail -3; else echo "no devfsadm in target (ok)"; fi
+echo "name_to_major present:"; ls -l /a/etc/name_to_major 2>&1
 touch /a/reconfigure
 /usr/bin/rm -f /a/etc/svc/profile/generic.xml
 ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
