@@ -538,6 +538,24 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                     say("phase3 trim rc=%d: %s" % (rc, out[-300:]))
                     rc,out = _ex("du -sk /usr /lib 2>/dev/null; du -sk /usr/lib/* 2>/dev/null | sort -n | tail -8; df -h /", t=300)
                     say("phase3 after-trim: %s" % out)
+                    # ===== safe lib-dir trim: remove whole /usr/lib subdirs that only serve features
+                    # FileOS never uses (SSH, GSS/Kerberos, IPsec/IKE, SCSI admin, cfgadm, PKCS#11
+                    # engines, printing, NFS). These are self-contained subdirectories, so removing them
+                    # cannot break mount/zfs/svc/agent (those use /lib + /usr/lib top-level libc/libnsl).
+                    say("phase3: safe /usr/lib subdir trim ...")
+                    libtrim = (
+                        "rm -rf /usr/lib/ssh /usr/lib/gss /usr/lib/krb5 /usr/lib/libike* "
+                        "/usr/lib/engines-3 /usr/lib/scsi /usr/lib/cfgadm /usr/lib/inet "
+                        "/usr/lib/sasl /usr/lib/sasl2 /usr/lib/print /usr/lib/lp /usr/lib/nfs "
+                        "/usr/lib/security/ldap /usr/lib/security/pam_krb5* "
+                        "/usr/lib/fs/nfs /usr/lib/fs/smb /usr/lib/fs/autofs "
+                        "/usr/lib/libxml2* 2>/dev/null; "
+                        "echo libtrim-done"
+                    )
+                    rc,out = _ex(libtrim, t=300)
+                    say("phase3 libtrim rc=%d: %s" % (rc, out[-200:]))
+                    rc,out = _ex("du -sk /usr/lib/* 2>/dev/null | sort -n | tail -8; df -h /", t=120)
+                    say("phase3 after libtrim: %s" % out)
                     # rebuild boot archive so the trimmed disk still boots
                     rc,out = _ex("bootadm update-archive -R / 2>&1 | tail -4", t=600)
                     say("phase3 update-archive rc=%d: %s" % (rc, out[-400:]))
