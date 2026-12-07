@@ -283,6 +283,10 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None, u
             "-serial", "unix:%s,server=on,wait=off" % ser_path,
             "-monitor", "unix:%s,server=on,wait=off" % mon_path,
             "-display", "none", "-no-reboot"]
+    if boot_from_disk:
+        # Keep the VM PAUSED on a guest reset instead of exiting, so if the installed disk fails to
+        # boot (panic / loader error / reboot) we can still screendump what is on the VGA console.
+        cmd.append("-no-shutdown")
     log = open(work / ("console_%s.log" % ("worker" if worker else ("boot" if boot_from_disk else "inst"))), "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     con = _Console(mon_path, ser_path); con.connect(); con.log = log
@@ -397,7 +401,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
 
         # ============ PHASE 2: boot from installed disk, wait for agent ============
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
-        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=False)
+        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
         try:
             # wait for the installed system to finish booting (login prompt ~60-90s). Snapshot early so
             # we can SEE a kernel panic / "aborting" / reboot if the installed disk fails to boot.
@@ -455,7 +459,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
 
         # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
         say("PHASE 3: cold boot installed disk, verify agent autostarts")
-        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=False)
+        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
         try:
             deadline = time.time() + 600
             while time.time() < deadline:
