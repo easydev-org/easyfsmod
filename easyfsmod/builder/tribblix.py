@@ -906,7 +906,15 @@ mkdir -p /a/boot
 title FileOS Tribblix
 bootfs rpool2/ROOT/tribblix
 EOF
+# CRITICAL: build the boot archive inside the target root. Without /a/platform/i86pc/amd64/boot_archive
+# the kernel boots to the loader "ok" prompt and dies with "No rootfs module provided, aborting".
 /sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
+mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
+/sbin/bootadm update-archive -R /a 2>&1 | tail -8
+echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
+# remount target fs the way live_install does for next boot
+/usr/sbin/zfs set canmount=noauto rpool2/ROOT/tribblix 2>/dev/null || true
+/usr/sbin/zfs set mountpoint=/ rpool2/ROOT/tribblix 2>/dev/null || true
 sync
 echo BOOTSTRAP_DONE
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
