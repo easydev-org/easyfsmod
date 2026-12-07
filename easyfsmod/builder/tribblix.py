@@ -787,12 +787,14 @@ echo "TARGET=$TARGET made=$made"
 # ============================================================================================
 if [ "%(use_ufs)s" = "1" ]; then
   echo "== ROOT=UFS: partition + newfs =="
-  # Lay out a VTOC the same way Tribblix's format-a-disk.sh does: slice 0 = root, spanning from the
-  # end of slice 8 (the boot area) to the end of slice 2 (whole disk); keep slice 8. No separate swap
-  # slice on this tiny root (swap can be a file / not needed for an appliance).
+  # Lay out the disk EXACTLY like Tribblix's format-a-disk.sh -B: FIRST write an fdisk (MBR) table with
+  # a single Solaris partition (this is what gptzfsboot/installboot needs — without it the MBR boot
+  # hangs at "Booting from Hard Disk..."), THEN carve VTOC slices 0 (root) + 8 (boot) inside it.
   DISK="/dev/rdsk/${TARGET}s2"
+  echo "-- fdisk -B (MBR Solaris partition) --"
+  /sbin/fdisk -B /dev/rdsk/${TARGET}p0 2>&1
   /usr/sbin/prtvtoc "$DISK" 2>/dev/null | /usr/bin/grep -v '^\*' > /tmp/tf
-  echo "-- prtvtoc before --"; /usr/bin/cat /tmp/tf
+  echo "-- prtvtoc after fdisk --"; /usr/bin/cat /tmp/tf
   START0=$(/usr/bin/awk '{ if ($1 == "8") print $5}' /tmp/tf)
   END0=$(/usr/bin/awk '{ if ($1 == "2") print $6}' /tmp/tf)
   SIZE0=$((END0-START0)); SIZE0=$((SIZE0+1))
@@ -803,7 +805,7 @@ if [ "%(use_ufs)s" = "1" ]; then
   /usr/sbin/fmthard -s /tmp/of "$DISK" 2>&1
   /usr/bin/ls -l /dev/dsk/${TARGET}s0 || true
   echo "== newfs s0 =="
-  /usr/bin/yes | /usr/sbin/newfs -m 1 /dev/rdsk/${TARGET}s0 2>&1 | /usr/bin/tail -5
+  echo y | /usr/sbin/newfs -m 1 /dev/rdsk/${TARGET}s0 2>&1 | /usr/bin/tail -6
   mkdir -p /a
   /usr/sbin/mount /dev/dsk/${TARGET}s0 /a 2>&1
   echo "===== MOUNT CHECK (UFS on /a) ====="
@@ -990,7 +992,7 @@ EOF
   /sbin/bootadm update-archive -R /a 2>&1 | tail -8
   echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
   echo "== installboot (MBR + gptzfsboot on %(tdev)s) ==" 
-  /usr/sbin/installboot -f -m /boot/pmbr /boot/gptzfsboot /dev/rdsk/${TARGET}s2 2>&1 | tail -5
+  /usr/sbin/installboot -f -m /boot/pmbr /boot/gptzfsboot /dev/rdsk/${TARGET}s0 2>&1 | tail -5
   /usr/bin/sync
 else
   /usr/bin/cat > /a/boot/menu.lst <<EOF
