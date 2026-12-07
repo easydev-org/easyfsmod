@@ -1047,6 +1047,10 @@ if [ "%(use_ufs)s" != "1" ]; then
 fi
 echo "-- sum of file sizes (logical) under /a --"
 /usr/bin/find /a -type f 2>/dev/null | /usr/bin/xargs /usr/bin/ls -l 2>/dev/null | /usr/bin/awk '{s+=$5} END{print s}'
+echo "-- /a/usr subdirs --"; /usr/bin/du -s /a/usr/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -12
+echo "-- /a/usr/share subdirs --"; /usr/bin/du -s /a/usr/share/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -12
+echo "-- /a/usr/lib subdirs --"; /usr/bin/du -s /a/usr/lib/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -12
+echo "-- /a/lib subdirs --"; /usr/bin/du -s /a/lib/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -10
 echo "===== END ====="
 } > /tmp/bootdiag.txt 2>&1
 /usr/bin/wget -q -O /dev/null --post-file=/tmp/bootdiag.txt "http://10.0.2.2:%(hp)d/diag-boot" 2>/dev/null || true
