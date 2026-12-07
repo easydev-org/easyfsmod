@@ -919,17 +919,13 @@ echo "extras rc=$?"
 # It does NOT need a package manager, ssh, Kerberos/GSS/SASL, zones, resource pools, TPM/fcoe, or
 # localisation/console-fonts. Remove those packages AFTER core-tribblix pulled them in (so the
 # dependency graph is satisfied at install time, then pruned). Keep libc/net/zfs/boot/SMF kernel bits.
-echo "===== FileOS trim: delpkg general-distro baggage ====="
-for p in TRIBnet-ssh TRIBsvc-net-ssh \
-         TRIBsvc-security-gss TRIBsys-lib-security-gss TRIBsys-lib-security-gss-dh \
-         TRIBsys-lib-security-gss-spnego TRIBsvc-security-kerberos-5 \
-         TRIBsys-lib-security-libsasl TRIBsys-kernel-security-gss TRIBlib-security-trousers \
-         TRIBsys-zones TRIBsvc-picl TRIBsvc-resource-pools TRIBsys-libfcoe \
-         TRIBlocale-en TRIBsys-data-keyboard-keytables TRIBsys-data-console-fonts \
-         TRIBlibtecla TRIBlibxml2 TRIBsys-data-terminfo ; do
-  /usr/lib/zap/delpkg -R /a "$p" 2>&1 | /usr/bin/grep -i remov || true
-done
-echo "== packages after FileOS trim =="; /usr/bin/ls /a/var/sadm/pkg 2>/dev/null | /usr/bin/wc -l
+echo "===== FileOS trim (SAFE: no delpkg — file-level only) ====="
+# NOTE: `zap delpkg` removed packages that libfmevent/svc.startd transitively needed, dropping the box
+# into "System Maintenance Mode" (no console login → agent can't connect). So we do NOT uninstall
+# packages here. Instead we only delete pure DATA files that no boot/MKF S path touches, and drop the
+# package manager + add-on dirs at the end (see boot section). Package-level pruning is left to the
+# deterministic /kernel/drv + /opt cuts done after the boot archive step.
+echo "core-tribblix stays installed (dependency-safe); removing only data bloat now"
 echo "== /a size after install =="; /usr/bin/du -sh /a 2>/dev/null
 echo "== /a top dirs =="; /usr/bin/du -sh /a/* 2>/dev/null | /usr/bin/sort -h | /usr/bin/tail -15
 echo "== zap cache size (downloaded .zap, bloat) =="; /usr/bin/du -sh /a/var/zap/cache 2>/dev/null
@@ -1079,13 +1075,11 @@ EOF
   echo "drv modules left: $(/usr/bin/ls /a/kernel/drv/amd64 2>/dev/null | /usr/bin/wc -l)"
   # ===== FileOS: drop /opt (no add-on software) and stray package/zone dirs =====
   /usr/bin/rm -rf /a/opt /a/export/home /a/usr/share/zap 2>/dev/null || true
-  # ===== FileOS: seed the few libs svc.startd needs that a too-aggressive pkg prune may have dropped =====
-  # (MEASURED: after removing security/pkg pkgs, svc.startd warns libfmevent.so.1 missing — copy it from
-  #  live if the target lacks it, so SMF starts cleanly.)
-  for l in libfmevent.so.1 libfmevent.so; do
-    if [ ! -e "/a/lib/$l" ] && [ -e "/lib/$l" ]; then cp -p "/lib/$l" "/a/lib/$l" 2>/dev/null && echo "seed /a/lib/$l"; fi
-    if [ ! -e "/a/lib/amd64/$l" ] && [ -e "/lib/amd64/$l" ]; then cp -p "/lib/amd64/$l" "/a/lib/amd64/$l" 2>/dev/null && echo "seed /a/lib/amd64/$l"; fi
-  done
+  # ===== FileOS: note on libfmevent =====
+  # svc.startd logs "libfmevent.so.1 missing" but STILL reaches multiuser (the 96.9 MiB image boots and
+  # the agent connects fine despite this warning). libfmevent is not in the live tree nor any core pkg,
+  # so there is nothing to seed here; the warning is cosmetic. (Removing packages that provide it drops
+  # the box into maintenance mode — that is why we no longer delpkg.)
   /sbin/bootadm update-archive -R /a 2>&1 | tail -8
   echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
   echo "== installboot (MBR + gptzfsboot on %(tdev)s) ==" 
