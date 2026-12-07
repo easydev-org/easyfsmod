@@ -764,6 +764,12 @@ zpool set failmode=continue rpool2 2>/dev/null || true
 zfs create -o mountpoint=legacy rpool2/ROOT
 zfs create -o mountpoint=/a rpool2/ROOT/tribblix
 zpool set bootfs=rpool2/ROOT/tribblix rpool2
+# Ensure /a is REALLY mounted on the target pool (auto-mount can silently fail if /a pre-exists).
+mkdir -p /a
+zfs mount rpool2/ROOT/tribblix 2>&1 || /usr/sbin/zfs mount rpool2/ROOT/tribblix 2>&1 || true
+echo "===== MOUNT CHECK (must show rpool2 on /a) ====="
+/usr/bin/df -h /a 2>&1
+/usr/bin/mount 2>&1 | /usr/bin/grep " /a " || echo "WARN: /a NOT mounted on zfs"
 mkdir -p /a/var/sadm/pkg /a/export
 zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
 
@@ -777,21 +783,36 @@ mkdir -p /a/var/zap
 cp -a /var/zap/. /a/var/zap/ 2>/dev/null || true
 mkdir -p /a/var/sadm/pkg /a/var/sadm/overlays
 cp -a /var/sadm/overlays/. /a/var/sadm/overlays/ 2>/dev/null || true
+# CRITICAL (from live_install.sh): point the package cache at the TARGET pool, not the live ramdisk.
+# The live ramdisk has only ~12 MB free; downloading core-tribblix packages into /var/zap/cache would
+# fill it instantly and fail. install-pkg -R /a reads cache_dir from the LIVE /etc/zap, so write it here.
+mkdir -p /a/var/zap/cache
+echo "/a/var/zap/cache" > /etc/zap/cache_dir
+echo "cache_dir=$(cat /etc/zap/cache_dir)"
 echo "== /a/etc/zap =="; ls /a/etc/zap 2>&1
 echo "== /a/var/zap =="; ls /a/var/zap 2>&1
 echo "== install-overlay availability (live) =="; ls -l /var/sadm/overlays/core-tribblix.* 2>&1
 
 echo "== installing core-tribblix ==" 
 {
+echo "===== /a MOUNT STATE BEFORE INSTALL ====="
+/usr/sbin/zfs list 2>&1
+/usr/bin/df -h /a 2>&1
+/usr/bin/mount 2>&1 | /usr/bin/grep -i " /a " 
+echo "ls /a:"; /usr/bin/ls -la /a 2>&1 | /usr/bin/head
+echo "===== install-overlay core-tribblix ====="
 /usr/lib/zap/install-overlay -R /a core-tribblix 2>&1
 echo "core-tribblix rc=$?"
 echo "== packages after core =="; /usr/bin/ls /a/var/sadm/pkg 2>/dev/null | /usr/bin/wc -l
-echo "== installing minimal kernel/drivers =="
+echo "===== install-pkg extras ====="
 /usr/lib/zap/install-pkg -R /a %(extras)s 2>&1
 echo "extras rc=$?"
 echo "== /a size after install =="; /usr/bin/du -sh /a 2>/dev/null
+echo "===== /a MOUNT STATE AFTER INSTALL ====="
+/usr/sbin/zfs list -o name,used,refer,mountpoint 2>&1
+/usr/bin/df -h /a 2>&1
 } > /tmp/inst.log 2>&1
-/usr/bin/curl -s -X POST --data-binary @/tmp/inst.log "http://10.0.2.2:%(hp)d/diag-install" >/dev/null 2>&1 || true
+/usr/bin/wget -q -O /dev/null --post-file=/tmp/inst.log "http://10.0.2.2:%(hp)d/diag-install" 2>/dev/null || true
 /usr/bin/cat /tmp/inst.log
 echo "== /a size =="; du -sh /a 2>/dev/null
 
