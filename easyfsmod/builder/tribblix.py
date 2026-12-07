@@ -1057,22 +1057,6 @@ EOF
   echo "setprop bootpath '$BOOTDEV'" >> /a/boot/solaris/bootenv.rc
   # build boot archive from the UFS root, then write the BIOS boot loader (pmbr + gptzfsboot)
   mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
-  # ===== FileOS: trim kernel drivers to only what q35 + virtio needs =====
-  # The stock core-tribblix pulls 184 /kernel/drv/amd64 modules (every vendor NIC/HBA/audio driver).
-  # A q35 guest with virtio-blk/net + USB-storage needs only a handful. Keep that allow-list and the
-  # modules they depend on (pci/pcieb/pci_pci bus, devfs, blkdev/sd/sdt, virtio, usb). Everything else
-  # is dead weight (~20+ MiB) that never loads. Mirror the same removals under /kernel/drv/*.conf.
-  echo "== FileOS: trim /kernel/drv to virtio+q35 allow-list =="
-  KEEP="blkdev sd sdt pci_pci pcieb pcie_pci aggr aggr_pci virtio vioif vioblk viona vioscsi \
-        xhci usba usbkp usb_ac usb_as usb_mid usbprn usbser usbftdi ugen hid conskbd consms \
-        kb8042 mouse8042 ps2if kstat random dtrace fasttrap tod0 iscsi itadm mlxcx"
-  cd /a/kernel/drv/amd64 2>/dev/null && for m in *; do
-    b="${m%%.*}"; keep=0
-    for k in $KEEP; do [ "$b" = "$k" ] && { keep=1; break; }; done
-    [ "$keep" = "0" ] && /usr/bin/rm -f "/a/kernel/drv/amd64/$m" "/a/kernel/drv/${b}.conf" 2>/dev/null
-  done
-  cd /
-  echo "drv modules left: $(/usr/bin/ls /a/kernel/drv/amd64 2>/dev/null | /usr/bin/wc -l)"
   # ===== FileOS: drop /opt (no add-on software) and stray package/zone dirs =====
   /usr/bin/rm -rf /a/opt /a/export/home /a/usr/share/zap 2>/dev/null || true
   # ===== FileOS: note on libfmevent =====
