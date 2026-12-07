@@ -732,7 +732,7 @@ TARGET="%(tdev)s"
 made=""
 if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
-  /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
+  /usr/sbin/zpool create -f -B -O compression=off rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
   # The 8G virtio target is an UNLABELED raw disk: it has NO /dev/dsk/*s2 slice node (a slice node
   # only appears after a disklabel exists). Enumerate WHOLE disks via `iostat -En` (reports exact
@@ -751,14 +751,14 @@ else
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
     echo "cand $n size=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
-      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
   done < /tmp/cands.txt
   # fallback: `format` for disks iostat might miss; use capacity from the "<...>" description
   if [ -z "$made" ]; then
     for n in $(/usr/sbin/format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
       case "$ROOT" in *"$n"*) continue;; esac
-      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-format $n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-format $n"; break; fi
     done
   fi
   # last resort: blindly try every cXtYdZ with an s2 or s0 node (zpool create on CD/ramdisk fails harmlessly)
@@ -767,7 +767,7 @@ else
       [ -e "$d" ] || continue
       n=$(basename "$d" | sed 's/s[0-9]*$//')
       case "$ROOT" in *"$n"*) continue;; esac
-      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
     done
   fi
 fi
