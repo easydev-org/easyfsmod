@@ -914,6 +914,22 @@ echo "== packages after core =="; /usr/bin/ls /a/var/sadm/pkg 2>/dev/null | /usr
 echo "===== install-pkg extras ====="
 /usr/lib/zap/install-pkg -R /a %(extras)s 2>&1
 echo "extras rc=$?"
+# ===== FileOS: remove general-distro baggage we do not need =====
+# FileOS is a tiny appliance: it boots, runs easyvm-agent, and edits filesystems (mkfs/mount/zpool/zfs).
+# It does NOT need a package manager, ssh, Kerberos/GSS/SASL, zones, resource pools, TPM/fcoe, or
+# localisation/console-fonts. Remove those packages AFTER core-tribblix pulled them in (so the
+# dependency graph is satisfied at install time, then pruned). Keep libc/net/zfs/boot/SMF kernel bits.
+echo "===== FileOS trim: delpkg general-distro baggage ====="
+for p in TRIBnet-ssh TRIBsvc-net-ssh \
+         TRIBsvc-security-gss TRIBsys-lib-security-gss TRIBsys-lib-security-gss-dh \
+         TRIBsys-lib-security-gss-spnego TRIBsvc-security-kerberos-5 \
+         TRIBsys-lib-security-libsasl TRIBsys-kernel-security-gss TRIBlib-security-trousers \
+         TRIBsys-zones TRIBsvc-picl TRIBsvc-resource-pools TRIBsys-libfcoe \
+         TRIBlocale-en TRIBsys-data-keyboard-keytables TRIBsys-data-console-fonts \
+         TRIBlibtecla TRIBlibxml2 TRIBsys-data-terminfo ; do
+  /usr/lib/zap/delpkg -R /a "$p" 2>&1 | /usr/bin/grep -i remov || true
+done
+echo "== packages after FileOS trim =="; /usr/bin/ls /a/var/sadm/pkg 2>/dev/null | /usr/bin/wc -l
 echo "== /a size after install =="; /usr/bin/du -sh /a 2>/dev/null
 echo "== /a top dirs =="; /usr/bin/du -sh /a/* 2>/dev/null | /usr/bin/sort -h | /usr/bin/tail -15
 echo "== zap cache size (downloaded .zap, bloat) =="; /usr/bin/du -sh /a/var/zap/cache 2>/dev/null
@@ -1050,6 +1066,15 @@ EOF
   echo "== installboot (MBR + gptzfsboot on %(tdev)s) ==" 
   /usr/sbin/installboot -f -m /boot/pmbr /boot/gptzfsboot /dev/rdsk/${TARGET}s0 2>&1 | tail -5
   /usr/bin/sync
+  # ===== FileOS: drop the package manager + its database from the finished image =====
+  # FileOS never installs/updates packages at runtime; zap + /var/sadm + its cache + the ${ALTROOT}-
+  # relative pkg metadata are pure general-distro baggage. Removing them (after installboot, so the
+  # bootloader is already in place) shaves real bytes and matches "tiny appliance, no package manager".
+  echo "== FileOS: remove package manager + pkg db =="
+  /usr/bin/rm -rf /a/usr/lib/zap /a/usr/bin/zap /a/usr/bin/zonestat 2>/dev/null || true
+  /usr/bin/rm -rf /a/var/sadm /a/var/zap /a/etc/zap 2>/dev/null || true
+  /usr/bin/rm -rf /a/usr/share/zap /a/opt 2>/dev/null || true
+  /usr/bin/du -sh /a 2>/dev/null
 else
   /usr/bin/cat > /a/boot/menu.lst <<EOF
 title FileOS Tribblix
