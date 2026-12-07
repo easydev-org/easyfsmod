@@ -29,8 +29,8 @@ MIRROR = os.environ.get("NETBSD_MIRROR", "https://ftp.netbsd.org/pub/NetBSD")
 # base first, then etc: base carries /sbin/init and most of /etc; the etc set completes it.
 SETS = ["base", "etc"]
 
-MAKEFS_SIZE = "8g"
-APPLIANCE_GIB = 8
+MAKEFS_SIZE = "1g"   # system disk 1 GiB (tail is a sparse hole)
+APPLIANCE_GIB = 1
 MAKEFS_INODES = "80000"
 
 

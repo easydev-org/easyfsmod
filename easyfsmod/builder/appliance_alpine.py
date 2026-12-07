@@ -170,11 +170,12 @@ def build_alpine_appliance(work: pathlib.Path, *, size_mb: int | None = None) ->
     # EXTRACTED raw occupies on the host (512 MiB → 128 MiB saves 384 MiB of tmp) and (b) how much the
     # running appliance can write to its own `/` (logs, /tmp, /run).
     #
-    # MEASURED (mke2fs -d of the real tree): 64 MiB holds it (28.6 MiB used) but leaves ~35 MiB and
-    # ext4's root-reserve eats into that — fine for our workload but no headroom. 128 MiB is the safe
-    # floor: ~50 MiB used, 2.5x headroom, and still a third of the old 512. Default 128; raise with
-    # EASYFSMOD_ALPINE_MB if a future tool needs more.
-    size = size_mb or int(os.environ.get("EASYFSMOD_ALPINE_MB", "128"))
+    # MEASURED (mke2fs -d of the real tree): the tree is ~50 MiB. The disk IMAGE (apparent) size does
+    # NOT change the .zst (~5.9 MiB) — unused blocks are holes zstd erases. It only sets how much the
+    # EXTRACTED raw costs on the host and how much the appliance can write to its own `/`.
+    # STANDARDISED: all appliance system disks are 1 GiB (was 8 GiB — unnecessary waste; not the
+    # target disk). zst size is unchanged; 1 GiB leaves ample headroom. Override EASYFSMOD_ALPINE_MB.
+    size = size_mb or int(os.environ.get("EASYFSMOD_ALPINE_MB", "1024"))
     raw = work / "easyfsmod-alpine.raw"
     mke2fs_image(tree, raw, size_mb=size)
     say("mke2fs: %s (%d MiB)" % (raw.name, size))

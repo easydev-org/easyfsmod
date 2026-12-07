@@ -97,11 +97,12 @@ SETS = [
 # One fewer `-f` than the note above suggests, but the same class of failure: at 4g the allocator's
 # arithmetic goes negative. The teardown of the 4g case was already in this file's history; this is
 # the size that does not reach it.
-MAKEFS_SIZE = "8g"   # small: makefs writes zeros in full; holes are dug back out (sparse) after
+MAKEFS_SIZE = "1g"   # system disk 1 GiB (real data ~705 MiB; not 8 GiB waste). makefs writes
+# zeros in full, holes dug back out (sparse) after.
 DISK_GIB = 128       # 已弃用（旧 boot 路径）；appliance 系统盘用 APPLIANCE_GIB
-# appliance 是“起 agent 的小系统盘”，不是目标盘——debian appliance 也是 8GiB。FreeBSD 同样 8GiB，
-# 且用 sparse_ufs_disk 挖洞成稀疏（makefs 的 -s 8g 会写满零，fallocate --dig-holes 回洞）。
-APPLIANCE_GIB = 8
+# appliance 是“起 agent 的小系统盘”，不是目标盘。STANDARDISED 到 1 GiB（原 8 GiB 无谓浪费）；
+# 真实数据 ~705 MiB < 1 GiB。用 sparse_ufs_disk 挖洞成稀疏（makefs 的 -s 1g 会写满零，回洞后线上很小）。
+APPLIANCE_GIB = 1
 MAKEFS_INODES = "80000"
 
 

@@ -247,7 +247,7 @@ def build_appliance(work: pathlib.Path) -> pathlib.Path:
     work.mkdir(parents=True, exist_ok=True)
 
     target = work / "openbsd.raw"
-    size_gib = int(os.environ.get("OPENBSD_DISK_GIB", "8"))
+    size_gib = int(os.environ.get("OPENBSD_DISK_GIB", "1"))
     if not target.exists():
         run(["truncate", "-s", "%dG" % size_gib, str(target)], step="truncate target")
 
