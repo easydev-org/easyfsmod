@@ -502,24 +502,41 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                         "du -sk /usr/* 2>/dev/null | sort -n | tail -12",
                         "du -sk /lib/* 2>/dev/null | sort -n | tail -8",
                         "du -sk /usr/share/* 2>/dev/null | sort -n | tail -10",
+                        "du -sk /usr/lib/* 2>/dev/null | sort -n | tail -15",
+                        "du -sk /usr/lib/fs/* 2>/dev/null | sort -n | tail -20",
+                        "du -sk /usr/bin/* 2>/dev/null | sort -n | tail -10",
                     ]:
                         rc,out = _ex(probe)
-                        say("phase3 probe [%s] rc=%d:\n%s" % (probe, rc, out[:1500]))
+                        say("phase3 probe [%s] rc=%d:\n%s" % (probe, rc, out[:1800]))
                     # SAFE aggressive cuts: localised docs/man already gone; now drop non-loading data that
                     # the fs-editing appliance never touches. This is deterministic (not sendkey).
                     say("phase3: applying FileOS trim ...")
                     trim = (
+                        # docs/locale/X/fonts/debug/headers
                         "rm -rf /usr/share/man /usr/share/doc /usr/share/info /usr/share/locale "
                         "/usr/lib/locale /usr/share/icons /usr/share/fonts /usr/share/help "
                         "/usr/share/examples /usr/include /usr/lib/debug /usr/share/gtk-doc "
                         "/usr/dict /usr/share/lib/terminfo /usr/share/terminfo 2>/dev/null; "
-                        "rm -rf /opt/* 2>/dev/null; "
+                        # static libs + object files (never needed at runtime, link-time only)
+                        "find /usr/lib /lib -name '*.a' -exec rm -f {} + 2>/dev/null; "
+                        "find /usr/lib /lib -name '*.o' -exec rm -f {} + 2>/dev/null; "
+                        # fs helpers: keep only ufs/zfs/pcfs/hsfs (mount/fsck/mkfs we use); drop the rest
+                        "for d in nfs smb autofs; do "
+                        "rm -rf /usr/lib/fs/$d 2>/dev/null; done; "
+                        # auth/crypto we do not use (no ssh/gss/sasl/kerberos) — keep libc's pam_unix path
+                        "rm -rf /usr/lib/gss /usr/lib/sasl /usr/lib/sasl2 /usr/lib/krb5 /usr/lib/pkcs11 "
+                        "/usr/lib/security/ldap 2>/dev/null; "
+                        # TPM/smartcard/print/ipf/ppp/samba extras that never load in the appliance
+                        "rm -rf /usr/lib/tpm /usr/lib/pcsc /usr/lib/print /usr/lib/ipf /usr/lib/pppd "
+                        "/usr/lib/samba /usr/lib/smbsrv /usr/lib/inet 2>/dev/null; "
+                        # big non-essential tool dirs
+                        "rm -rf /opt/* /usr/sadm /usr/ccs /usr/xpg4 2>/dev/null; "
                         "rm -rf /usr/lib/zap /usr/bin/zap /var/sadm /var/zap /etc/zap 2>/dev/null; "
                         "echo trimmed-fileos"
                     )
                     rc,out = _ex(trim, t=1200)
                     say("phase3 trim rc=%d: %s" % (rc, out[-300:]))
-                    rc,out = _ex("du -sk /usr /lib 2>/dev/null; df -h /", t=300)
+                    rc,out = _ex("du -sk /usr /lib 2>/dev/null; du -sk /usr/lib/* 2>/dev/null | sort -n | tail -8; df -h /", t=300)
                     say("phase3 after-trim: %s" % out)
                     # rebuild boot archive so the trimmed disk still boots
                     rc,out = _ex("bootadm update-archive -R / 2>&1 | tail -4", t=600)
