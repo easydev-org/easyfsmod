@@ -307,7 +307,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
     agent = fetch(AGENT_URL, work / "easyvm-agent")
     target = work / "tribblix.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
 
     http_port = _free_port()
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
@@ -845,6 +845,13 @@ echo "===== install-pkg extras ====="
 /usr/lib/zap/install-pkg -R /a %(extras)s 2>&1
 echo "extras rc=$?"
 echo "== /a size after install =="; /usr/bin/du -sh /a 2>/dev/null
+echo "== /a top dirs =="; /usr/bin/du -sh /a/* 2>/dev/null | /usr/bin/sort -h | /usr/bin/tail -15
+echo "== zap cache size (downloaded .zap, bloat) =="; /usr/bin/du -sh /a/var/zap/cache 2>/dev/null
+# Remove the downloaded package cache: those .zap files are already-compressed blobs sitting on the
+# target, pure bloat (the installed files are already unpacked under /a). live_install keeps cache off
+# the target; we redirected cache_dir to /a only to avoid filling the 12 MB live ramdisk.
+/usr/bin/rm -rf /a/var/zap/cache/* 2>/dev/null || true
+echo "== /a size after cache clean =="; /usr/bin/du -sh /a 2>/dev/null
 echo "===== /a MOUNT STATE AFTER INSTALL ====="
 /usr/sbin/zfs list -o name,used,refer,mountpoint 2>&1
 /usr/bin/df -h /a 2>&1
@@ -1020,7 +1027,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     (httpdir / "boot.sh").chmod(0o644)
     target = work / "tribblix-min.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "8") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
 
     # Drive the WORKER over its serial console (sendkey) — proven to reach a root shell on this disk.
     # No dependency on the worker's baked-agent protocol (which differs in op support). QMP is used only
