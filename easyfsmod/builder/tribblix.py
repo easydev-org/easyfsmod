@@ -732,7 +732,7 @@ TARGET="%(tdev)s"
 made=""
 if [ -n "$TARGET" ]; then
   TARGET=$(echo "$TARGET" | sed 's#/dev/[rd]*sk/##; s/s2$//; s#.*/##')
-  /usr/sbin/zpool create -f -B -O compression=off rpool2 "$TARGET" 2>&1 && made="$TARGET"
+  /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$TARGET" 2>&1 && made="$TARGET"
 else
   # The 8G virtio target is an UNLABELED raw disk: it has NO /dev/dsk/*s2 slice node (a slice node
   # only appears after a disklabel exists). Enumerate WHOLE disks via `iostat -En` (reports exact
@@ -751,14 +751,14 @@ else
     case "$ROOT" in *"$n"*) echo "skip-root $n"; continue;; esac
     echo "cand $n size=$szr"
     if [ -n "$szr" ] && [ "$szr" -gt 2147483648 ] 2>/dev/null; then
-      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; break; fi
     fi
   done < /tmp/cands.txt
   # fallback: `format` for disks iostat might miss; use capacity from the "<...>" description
   if [ -z "$made" ]; then
     for n in $(/usr/sbin/format </dev/null 2>/dev/null | sed -n 's/^[ ]*[0-9][0-9]*\. \(c[0-9][0-9]*t[0-9][0-9]*d[0-9][0-9]*\)[ ].*/\1/p'); do
       case "$ROOT" in *"$n"*) continue;; esac
-      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-format $n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-format $n"; break; fi
     done
   fi
   # last resort: blindly try every cXtYdZ with an s2 or s0 node (zpool create on CD/ramdisk fails harmlessly)
@@ -767,7 +767,7 @@ else
       [ -e "$d" ] || continue
       n=$(basename "$d" | sed 's/s[0-9]*$//')
       case "$ROOT" in *"$n"*) continue;; esac
-      if /usr/sbin/zpool create -f -B -O compression=off rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
+      if /usr/sbin/zpool create -f -B -O compression=lz4 rpool2 "$n" 2>&1; then made="$n"; TARGET="$n"; echo "made-by-try $n"; break; fi
     done
   fi
 fi
@@ -961,6 +961,11 @@ echo "-- zpool get bootfs --"; /usr/sbin/zpool get bootfs rpool2 2>&1
 echo "-- prtvtoc target --"; /usr/sbin/prtvtoc /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
 echo "-- /a/boot listing --"; /usr/bin/ls -la /a/boot 2>&1
 echo "--157MB /a/boot/loader & gptzfsboot exist? --"; /usr/bin/ls -l /a/boot/loader /a/boot/gptzfsboot /a/boot/pmbr 2>&1
+echo "-- zfs send of live data ONLY (measure real live bytes; basis for a clean-layout repack) --"
+/usr/sbin/zfs snapshot -r rpool2@pack 2>&1
+/usr/sbin/zfs send -R -c rpool2@pack 2>/dev/null | /usr/bin/wc -c
+echo "-- sum of file sizes (logical) under /a --"
+/usr/bin/find /a -type f 2>/dev/null | /usr/bin/xargs /usr/bin/ls -l 2>/dev/null | /usr/bin/awk '{s+=$5} END{print s}'
 echo "===== END ====="
 } > /tmp/bootdiag.txt 2>&1
 /usr/bin/wget -q -O /dev/null --post-file=/tmp/bootdiag.txt "http://10.0.2.2:%(hp)d/diag-boot" 2>/dev/null || true
