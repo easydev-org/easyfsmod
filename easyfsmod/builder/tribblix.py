@@ -399,9 +399,11 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
             try: con.mon.close() if con.mon else None
             except Exception: pass
 
+        # UFS disks boot via MBR/gptzfsboot (legacy BIOS) -> must use SeaBIOS, not OVMF/UEFI.
+        _disk_uefi = not (os.environ.get("EASYFSMOD_TRIBBLIX_UFS", "1") == "1")
         # ============ PHASE 2: boot from installed disk, wait for agent ============
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
-        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
         try:
             # wait for the installed system to finish booting (login prompt ~60-90s). Snapshot early so
             # we can SEE a kernel panic / "aborting" / reboot if the installed disk fails to boot.
@@ -459,7 +461,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
 
         # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
         say("PHASE 3: cold boot installed disk, verify agent autostarts")
-        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
+        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
         try:
             deadline = time.time() + 600
             while time.time() < deadline:
@@ -774,18 +776,53 @@ fi
 echo "TARGET=$TARGET made=$made"
 [ -z "$made" ] && { echo NO_TARGET; exit 1; }
 
-zpool set failmode=continue rpool2 2>/dev/null || true
-zfs create -o mountpoint=legacy rpool2/ROOT
-zfs create -o mountpoint=/a rpool2/ROOT/tribblix
-zpool set bootfs=rpool2/ROOT/tribblix rpool2
-# Ensure /a is REALLY mounted on the target pool (auto-mount can silently fail if /a pre-exists).
-mkdir -p /a
-zfs mount rpool2/ROOT/tribblix 2>&1 || /usr/sbin/zfs mount rpool2/ROOT/tribblix 2>&1 || true
-echo "===== MOUNT CHECK (must show rpool2 on /a) ====="
-/usr/bin/df -h /a 2>&1
-/usr/bin/mount 2>&1 | /usr/bin/grep " /a " || echo "WARN: /a NOT mounted on zfs"
-mkdir -p /a/var/sadm/pkg /a/export
-zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
+# ============================================================================================
+# ROOT FILESYSTEM: UFS (default for the minimal appliance) or ZFS (fallback).
+# WHY UFS: a ZFS pool scatters its metaslab/spacemap metadata across the WHOLE disk, so the outer
+# `zstd` of the raw image cannot shrink it (compressed result ends up >= the real data; e.g. 155M of
+# files -> 246M .zst). UFS — like ext4/FFS — writes data contiguously and leaves the tail a hole, so
+# zstd compresses it like the Alpine/BSD appliances (single-digit-to-tens of MiB). The appliance only
+# needs a bootable root + the fs tools; ZFS-on-USB target editing is unaffected (the zfs kernel module
+# and zpool/zfs tools work regardless of what the ROOT fs is). Set EASYFSMOD_TRIBBLIX_UFS=0 for ZFS.
+# ============================================================================================
+if [ "%(use_ufs)s" = "1" ]; then
+  echo "== ROOT=UFS: partition + newfs =="
+  # Lay out a VTOC the same way Tribblix's format-a-disk.sh does: slice 0 = root, spanning from the
+  # end of slice 8 (the boot area) to the end of slice 2 (whole disk); keep slice 8. No separate swap
+  # slice on this tiny root (swap can be a file / not needed for an appliance).
+  DISK="/dev/rdsk/${TARGET}s2"
+  /usr/sbin/prtvtoc "$DISK" 2>/dev/null | /usr/bin/grep -v '^\*' > /tmp/tf
+  echo "-- prtvtoc before --"; /usr/bin/cat /tmp/tf
+  START0=$(/usr/bin/awk '{ if ($1 == "8") print $5}' /tmp/tf)
+  END0=$(/usr/bin/awk '{ if ($1 == "2") print $6}' /tmp/tf)
+  SIZE0=$((END0-START0)); SIZE0=$((SIZE0+1))
+  echo "0 2 00 $START0 $SIZE0" > /tmp/of
+  /usr/bin/awk '{ if ($1 == "8") print $1,$2,$3,$4,$5}' /tmp/tf >> /tmp/of
+  echo "disk slice8 start=$START0 slice2 end=$END0 s0 size=$SIZE0"
+  echo "-- new VTOC --"; /usr/bin/cat /tmp/of
+  /usr/sbin/fmthard -s /tmp/of "$DISK" 2>&1
+  /usr/bin/ls -l /dev/dsk/${TARGET}s0 || true
+  echo "== newfs s0 =="
+  /usr/bin/yes | /usr/sbin/newfs -m 1 /dev/rdsk/${TARGET}s0 2>&1 | /usr/bin/tail -5
+  mkdir -p /a
+  /usr/sbin/mount /dev/dsk/${TARGET}s0 /a 2>&1
+  echo "===== MOUNT CHECK (UFS on /a) ====="
+  /usr/bin/df -h /a 2>&1
+  mkdir -p /a/var/sadm/pkg /a/export
+else
+  zpool set failmode=continue rpool2 2>/dev/null || true
+  zfs create -o mountpoint=legacy rpool2/ROOT
+  zfs create -o mountpoint=/a rpool2/ROOT/tribblix
+  zpool set bootfs=rpool2/ROOT/tribblix rpool2
+  # Ensure /a is REALLY mounted on the target pool (auto-mount can silently fail if /a pre-exists).
+  mkdir -p /a
+  zfs mount rpool2/ROOT/tribblix 2>&1 || /usr/sbin/zfs mount rpool2/ROOT/tribblix 2>&1 || true
+  echo "===== MOUNT CHECK (must show rpool2 on /a) ====="
+  /usr/bin/df -h /a 2>&1
+  /usr/bin/mount 2>&1 | /usr/bin/grep " /a " || echo "WARN: /a NOT mounted on zfs"
+  mkdir -p /a/var/sadm/pkg /a/export
+  zfs create -o mountpoint=/a/export rpool2/export 2>/dev/null || true
+fi
 
 # install-overlay/-pkg operate on ${ALTROOT} but read the zap repo CONFIG + catalogs from
 # ${ALTROOT}/etc/zap and ${ALTROOT}/var/zap. An EMPTY /a has neither, so `get-version`/`resolve-alias`
@@ -935,35 +972,56 @@ touch /a/reconfigure
 /usr/bin/rm -f /a/etc/svc/profile/generic.xml
 ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
 mkdir -p /a/boot
-/usr/bin/cat > /a/boot/menu.lst <<EOF
+if [ "%(use_ufs)s" = "1" ]; then
+  # ---- UFS root: menu, vfstab, boot loader (MBR gptzfsboot), bootpath, boot archive ----
+  /usr/bin/cat > /a/boot/menu.lst <<EOF
+title FileOS Tribblix
+EOF
+  # root in vfstab (s0=root ufs); no separate swap slice (appliance doesn't need swap)
+  /usr/bin/printf '/dev/dsk/%%ss0\t/dev/rdsk/%%ss0\t/\tufs\t1\tno\tlogging\n' "$TARGET" "$TARGET" > /a/etc/vfstab
+  # UFS boot MUST record the root device path (no ZFS bootfs property to lean on).
+  BOOTDEV=$(/usr/bin/ls -l /dev/dsk/${TARGET}s0 | /usr/bin/awk '{print $NF}' | /usr/bin/sed 's:../../devices::')
+  echo "bootpath=$BOOTDEV"
+  /usr/bin/grep -v '^setprop bootpath' /a/boot/solaris/bootenv.rc > /tmp/be.rc 2>/dev/null || true
+  /usr/bin/cp /tmp/be.rc /a/boot/solaris/bootenv.rc 2>/dev/null || true
+  echo "setprop bootpath '$BOOTDEV'" >> /a/boot/solaris/bootenv.rc
+  # build boot archive from the UFS root, then write the BIOS boot loader (pmbr + gptzfsboot)
+  mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
+  /sbin/bootadm update-archive -R /a 2>&1 | tail -8
+  echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
+  echo "== installboot (MBR + gptzfsboot on %(tdev)s) ==" 
+  /usr/sbin/installboot -f -m /boot/pmbr /boot/gptzfsboot /dev/rdsk/${TARGET}s2 2>&1 | tail -5
+  /usr/bin/sync
+else
+  /usr/bin/cat > /a/boot/menu.lst <<EOF
 title FileOS Tribblix
 bootfs rpool2/ROOT/tribblix
 EOF
-# CRITICAL: build the boot archive inside the target root. Without /a/platform/i86pc/amd64/boot_archive
-# the kernel boots to the loader "ok" prompt and dies with "No rootfs module provided, aborting".
-/sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
-mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
-/sbin/bootadm update-archive -R /a 2>&1 | tail -8
-echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
-# remount target fs the way live_install does for next boot
-/usr/sbin/zfs set canmount=noauto rpool2/ROOT/tribblix 2>/dev/null || true
-/usr/sbin/zfs set mountpoint=/ rpool2/ROOT/tribblix 2>/dev/null || true
+  # CRITICAL: build the boot archive inside the target root. Without /a/platform/i86pc/amd64/boot_archive
+  # the kernel boots to the loader "ok" prompt and dies with "No rootfs module provided, aborting".
+  /sbin/bootadm install-bootloader -f -M -P rpool2 2>&1 | tail -5
+  mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
+  /sbin/bootadm update-archive -R /a 2>&1 | tail -8
+  echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
+  # remount target fs the way live_install does for next boot
+  /usr/sbin/zfs set canmount=noauto rpool2/ROOT/tribblix 2>/dev/null || true
+  /usr/sbin/zfs set mountpoint=/ rpool2/ROOT/tribblix 2>/dev/null || true
+fi
 # ---- report the resulting disk's boot layout so we can diagnose "disk won't boot" host-side ----
 {
-echo "===== TARGET BOOT DIAG ====="
-echo "-- zfs space --"; /usr/sbin/zfs list -o name,used,avail,refer,compressratio rpool2 rpool2/ROOT rpool2/ROOT/tribblix 2>&1
+echo "===== TARGET BOOT DIAG (UFS=%(use_ufs)s) ====="
 echo "-- df /a --"; /usr/bin/df -h /a 2>&1
 echo "-- /a/sbin/init present? --"; /usr/bin/ls -l /a/sbin/init /a/sbin 2>&1
-echo "-- /a/usr/sbin/init present? --"; /usr/bin/ls -l /a/usr/sbin/init 2>&1
 echo "-- /a top dirs (no sort -h) --"; /usr/bin/du -s /a/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -20
-echo "-- zpool status --"; /usr/sbin/zpool status rpool2 2>&1
-echo "-- zpool get bootfs --"; /usr/sbin/zpool get bootfs rpool2 2>&1
-echo "-- prtvtoc target --"; /usr/sbin/prtvtoc /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
+echo "-- prtvtoc target --"; /usr/sbin/prtvtoc /dev/rdsk/${TARGET}s2 2>&1 | /usr/bin/head -30
+echo "-- /a/etc/vfstab --"; /usr/bin/cat /a/etc/vfstab 2>&1
 echo "-- /a/boot listing --"; /usr/bin/ls -la /a/boot 2>&1
-echo "--157MB /a/boot/loader & gptzfsboot exist? --"; /usr/bin/ls -l /a/boot/loader /a/boot/gptzfsboot /a/boot/pmbr 2>&1
-echo "-- zfs send of live data ONLY (measure real live bytes; basis for a clean-layout repack) --"
-/usr/sbin/zfs snapshot -r rpool2@pack 2>&1
-/usr/sbin/zfs send -R -c rpool2@pack 2>/dev/null | /usr/bin/wc -c
+echo "-- /boot/loader & gptzfsboot exist? --"; /usr/bin/ls -l /a/boot/loader /a/boot/gptzfsboot /a/boot/pmbr 2>&1
+if [ "%(use_ufs)s" != "1" ]; then
+  echo "-- zfs space --"; /usr/sbin/zfs list -o name,used,avail,refer,compressratio rpool2 rpool2/ROOT rpool2/ROOT/tribblix 2>&1
+  echo "-- zpool status --"; /usr/sbin/zpool status rpool2 2>&1
+  echo "-- zfs send of live data --"; /usr/sbin/zfs snapshot -r rpool2@pack 2>&1; /usr/sbin/zfs send -R -c rpool2@pack 2>/dev/null | /usr/bin/wc -c
+fi
 echo "-- sum of file sizes (logical) under /a --"
 /usr/bin/find /a -type f 2>/dev/null | /usr/bin/xargs /usr/bin/ls -l 2>/dev/null | /usr/bin/awk '{s+=$5} END{print s}'
 echo "===== END ====="
@@ -973,7 +1031,8 @@ echo "===== END ====="
 sync
 echo BOOTSTRAP_DONE
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
-       "srcflag": ("-s %s " % src) if src else ""}
+       "srcflag": ("-s %s " % src) if src else "",
+       "use_ufs": ("1" if os.environ.get("EASYFSMOD_TRIBBLIX_UFS", "1") == "1" else "0")}
 
 
 class _QMP:
