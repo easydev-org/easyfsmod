@@ -395,8 +395,14 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
         proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu)
         try:
-            # wait for the installed system to finish booting (login prompt ~60-90s)
-            con.pump(95)
+            # wait for the installed system to finish booting (login prompt ~60-90s). Snapshot early so
+            # we can SEE a kernel panic / "aborting" / reboot if the installed disk fails to boot.
+            for _t in (20, 20, 20, 20, 20):   # 100s total with a shot each 20s
+                con.pump(_t)
+                if proc.poll() is not None:
+                    con.dbgshot(work, "05a_boot_exited")
+                    raise SystemExit("tribblix: boot-from-disk qemu exited early (%d)" % proc.returncode)
+            con.dbgshot(work, "05a_after_boot")
             # log in as root on the installed system
             con.keys("root\r"); con.pump(3)
             con.keys("tribblix\r"); con.pump(6)
