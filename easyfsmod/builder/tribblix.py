@@ -307,7 +307,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
     agent = fetch(AGENT_URL, work / "easyvm-agent")
     target = work / "tribblix.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "2") + "G", str(target)], check=True)
 
     http_port = _free_port()
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
@@ -951,12 +951,15 @@ echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
 # ---- report the resulting disk's boot layout so we can diagnose "disk won't boot" host-side ----
 {
 echo "===== TARGET BOOT DIAG ====="
+echo "-- zfs space --"; /usr/sbin/zfs list -o name,used,avail,refer,compressratio rpool2 rpool2/ROOT rpool2/ROOT/tribblix 2>&1
+echo "-- df /a --"; /usr/bin/df -h /a 2>&1
+echo "-- /a/sbin/init present? --"; /usr/bin/ls -l /a/sbin/init /a/sbin 2>&1
+echo "-- /a/usr/sbin/init present? --"; /usr/bin/ls -l /a/usr/sbin/init 2>&1
+echo "-- /a top dirs (no sort -h) --"; /usr/bin/du -s /a/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -20
 echo "-- zpool status --"; /usr/sbin/zpool status rpool2 2>&1
 echo "-- zpool get bootfs --"; /usr/sbin/zpool get bootfs rpool2 2>&1
 echo "-- prtvtoc target --"; /usr/sbin/prtvtoc /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
-echo "-- fdisk -W - target --"; /usr/sbin/fdisk -W - /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
 echo "-- /a/boot listing --"; /usr/bin/ls -la /a/boot 2>&1
-echo "-- bootadm list-bootloader --"; /sbin/bootadm list-bootloader -P rpool2 2>&1
 echo "--157MB /a/boot/loader & gptzfsboot exist? --"; /usr/bin/ls -l /a/boot/loader /a/boot/gptzfsboot /a/boot/pmbr 2>&1
 echo "===== END ====="
 } > /tmp/bootdiag.txt 2>&1
@@ -1027,7 +1030,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     (httpdir / "boot.sh").chmod(0o644)
     target = work / "tribblix-min.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "2") + "G", str(target)], check=True)
 
     # Drive the WORKER over its serial console (sendkey) — proven to reach a root shell on this disk.
     # No dependency on the worker's baked-agent protocol (which differs in op support). QMP is used only
