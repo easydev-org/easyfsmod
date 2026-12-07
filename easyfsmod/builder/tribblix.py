@@ -782,7 +782,14 @@ cp -a /etc/zap /a/etc/zap 2>/dev/null || cp -r /etc/zap /a/etc/zap 2>/dev/null |
 mkdir -p /a/var/zap
 cp -a /var/zap/. /a/var/zap/ 2>/dev/null || true
 mkdir -p /a/var/sadm/pkg /a/var/sadm/overlays
-cp -a /var/sadm/overlays/. /a/var/sadm/overlays/ 2>/dev/null || true
+# Copy overlay DEFINITIONS (.ovl/.pkgs) so install-overlay can find them, but DO NOT copy the
+# `installed/` marker files: the live image already has installed/core-tribblix and installed/base-server,
+# and install-overlay exits immediately (installs nothing) if ${ALTROOT}/var/sadm/overlays/installed/<ovl>
+# exists. An empty /a must look "not yet installed".
+cp -a /var/sadm/overlays/*.ovl /a/var/sadm/overlays/ 2>/dev/null || true
+cp -a /var/sadm/overlays/*.pkgs /a/var/sadm/overlays/ 2>/dev/null || true
+rm -rf /a/var/sadm/overlays/installed 2>/dev/null || true
+mkdir -p /a/var/sadm/overlays/installed 2>/dev/null || true
 # CRITICAL (from live_install.sh): point the package cache at the TARGET pool, not the live ramdisk.
 # The live ramdisk has only ~12 MB free; downloading core-tribblix packages into /var/zap/cache would
 # fill it instantly and fail. install-pkg -R /a reads cache_dir from the LIVE /etc/zap, so write it here.
@@ -792,6 +799,22 @@ echo "cache_dir=$(cat /etc/zap/cache_dir)"
 echo "== /a/etc/zap =="; ls /a/etc/zap 2>&1
 echo "== /a/var/zap =="; ls /a/var/zap 2>&1
 echo "== install-overlay availability (live) =="; ls -l /var/sadm/overlays/core-tribblix.* 2>&1
+
+# pkgadd (inside install-overlay/-pkg) needs the target root to already have the standard directory
+# skeleton, and creates device symlinks like /a/dev/dld and lock files like /a/var/run/*.lck. An empty
+# /a has none of these, so the FIRST package fails at pkgadd and (silently) nothing is installed.
+# Reproduce live_install.sh's "Adding extra directories" BEFORE installing any package.
+cd /a
+ln -s ./usr/bin . 2>/dev/null
+mkdir -m 1777 tmp 2>/dev/null
+mkdir -p system/contract system/object system/boot proc mnt dev devices/pseudo 2>/dev/null
+mkdir -p dev/fd dev/rmt dev/swap dev/dsk dev/rdsk dev/net dev/ipnet 2>/dev/null
+mkdir -p dev/sad dev/pts dev/term dev/vt dev/zcons 2>/dev/null
+mkdir -p var/run var/sadm/install var/sadm/install/logs var/sadm/install/contents 2>/dev/null
+chgrp -R sys dev devices mnt 2>/dev/null
+chmod 555 system system/* proc 2>/dev/null
+chmod 1777 tmp 2>/dev/null
+echo "== /a skeleton =="; ls -ld /a/dev /a/var/run /a/var/sadm/install 2>&1
 
 echo "== installing core-tribblix ==" 
 {
