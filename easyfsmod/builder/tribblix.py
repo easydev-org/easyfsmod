@@ -403,86 +403,104 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
         _disk_uefi = not (os.environ.get("EASYFSMOD_TRIBBLIX_UFS", "1") == "1")
         # ============ PHASE 2: boot from installed disk, wait for agent ============
         say("PHASE 2: boot installed disk, wait for agent reverse connection")
-        proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
-        try:
-            # wait for the installed system to finish booting (login prompt ~60-90s). Snapshot early so
-            # we can SEE a kernel panic / "aborting" / reboot if the installed disk fails to boot.
-            for _t in (20, 20, 20, 20, 20):   # 100s total with a shot each 20s
-                con.pump(_t)
-                if proc.poll() is not None:
-                    con.dbgshot(work, "05a_boot_exited")
-                    raise SystemExit("tribblix: boot-from-disk qemu exited early (%d)" % proc.returncode)
-            con.dbgshot(work, "05a_after_boot")
-            # log in as root on the installed system
-            con.keys("root\r"); con.pump(3)
-            con.keys("tribblix\r"); con.pump(6)
-            con.dbgshot(work, "05b_installed_login")
-            # bring up networking the illumos way (the installed system uses ipadm/svc-network). Try
-            # the standard physical service + DHCP, then a static fallback.
-            net = [
-                "svcadm enable network/physical:default",
-                "svcadm enable network/ip-interface-management:default 2>/dev/null",
-                "ipadm create-if vioif0 2>/dev/null",
-                "ipadm create-addr -T dhcp vioif0/v4 2>/dev/null",
-                "ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4static 2>/dev/null",
-                "ipadm show-addr vioif0/v4",
-                "ifconfig vioif0",
-            ]
-            for line in net:
-                con.keys(line + "\r"); con.pump(2)
-            # fetch + run phase2.sh (installs agent + SMF service + starts it)
-            url = "http://10.0.2.2:%d/phase2.sh" % http_port
-            con.keys("cd /tmp; rm -f phase2.sh; wget %s\r" % url); con.pump(4)
-            con.keys("sh phase2.sh\r"); con.pump(10)
-            con.dbgshot(work, "05c_phase2_ran")
-            # poll for the reverse connection (this boot had phase2.sh configure things)
-            deadline = time.time() + 600
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise SystemExit("tribblix: boot-from-disk qemu exited (%d)" % proc.returncode)
-                if reverse.healthz():
-                    say("agent connected (phase-2 config boot)")
+        # A freshly-installed illumos updates its boot archive on first boot and REBOOTS once
+        # ("Reboot required"). That is expected. We allow up to 3 disk boots: wait through the first-boot
+        # reboot, then log in, bring the network up, and run phase2.sh (installs + starts the agent).
+        reverse_ok = False
+        con = None
+        for _boot in range(3):
+            proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
+            try:
+                exited = False
+                for _t in (20, 20, 20, 20, 20, 20, 20):   # up to 140s per boot, shot each 20s
+                    con.pump(_t)
+                    if proc.poll() is not None:
+                        con.dbgshot(work, "05a_boot_exited_%d" % _boot)
+                        exited = True
+                        break
+                con.dbgshot(work, "05a_after_boot_%d" % _boot)
+                if exited and _boot < 2:
+                    say("phase2: qemu exited (likely first-boot reboot); booting disk again ...")
+                    continue
+                con.keys("root\r"); con.pump(3)
+                con.keys("tribblix\r"); con.pump(6)
+                con.dbgshot(work, "05b_installed_login_%d" % _boot)
+                net = [
+                    "svcadm enable network/physical:default",
+                    "svcadm enable network/ip-interface-management:default 2>/dev/null",
+                    "ipadm create-if vioif0 2>/dev/null",
+                    "ipadm create-addr -T dhcp vioif0/v4 2>/dev/null",
+                    "ipadm create-addr -T static -a 10.0.2.15/24 vioif0/v4static 2>/dev/null",
+                    "ipadm show-addr vioif0/v4",
+                    "ifconfig vioif0",
+                ]
+                for line in net:
+                    con.keys(line + "\r"); con.pump(2)
+                url = "http://10.0.2.2:%d/phase2.sh" % http_port
+                con.keys("cd /tmp; rm -f phase2.sh; wget %s\r" % url); con.pump(4)
+                con.keys("sh phase2.sh\r"); con.pump(10)
+                con.dbgshot(work, "05c_phase2_ran_%d" % _boot)
+                deadline = time.time() + 300
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if reverse.healthz():
+                        say("agent connected (phase-2 config boot)")
+                        reverse_ok = True
+                        break
+                    con.pump(5)
+                try: reverse.agent().shutdown()
+                except Exception: pass
+                try: proc.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try: proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired: proc.kill()
+                if reverse_ok:
                     break
-                con.pump(5)
-            else:
-                con.dbgshot(work, "06_boot_timeout")
-                raise SystemExit("tribblix: agent never dialed back within 600s (phase2)")
-            # power this VM off cleanly, then COLD BOOT to prove autostart (network + agent with no
-            # manual steps — this is what makes the disk usable as an appliance / bootstrap worker).
-            try: reverse.agent().shutdown()
-            except Exception: pass
-            try: proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try: proc.wait(timeout=30)
-                except subprocess.TimeoutExpired: proc.kill()
-        finally:
-            log2.close()
+                if _boot < 2:
+                    say("phase2: agent not connected this boot; retrying disk boot ...")
+            finally:
+                try: log2.close()
+                except Exception: pass
+        if not reverse_ok:
+            if con is not None:
+                con.dbgshot(work, "05z_phase2_failed")
+            raise SystemExit("tribblix: agent never connected in phase2 after retries")
 
         # ============ PHASE 3: COLD BOOT — verify agent auto-starts (no manual input) ============
         say("PHASE 3: cold boot installed disk, verify agent autostarts")
-        proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
-        try:
-            deadline = time.time() + 600
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    raise SystemExit("tribblix: phase3 qemu exited (%d)" % proc.returncode)
-                if reverse.healthz():
-                    say("AUTOSTART OK: agent connected on cold boot with no manual input")
+        auto_ok = False
+        for _cb in range(3):
+            proc, con, log3 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
+            try:
+                deadline = time.time() + 400
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if reverse.healthz():
+                        say("AUTOSTART OK: agent connected on cold boot with no manual input")
+                        auto_ok = True
+                        break
+                    con.pump(5)
+                try: reverse.agent().shutdown()
+                except Exception: pass
+                try: proc.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try: proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired: proc.kill()
+                if auto_ok:
                     break
-                con.pump(5)
-            else:
+                if _cb < 2:
+                    say("phase3: no autostart this boot (maybe first-boot reboot); retrying ...")
+            finally:
+                try: log3.close()
+                except Exception: pass
+        if not auto_ok:
+            if con is not None:
                 con.dbgshot(work, "07_autostart_failed")
-                raise SystemExit("tribblix: agent did NOT autostart on cold boot within 600s")
-            try: reverse.agent().shutdown()
-            except Exception: pass
-            try: proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try: proc.wait(timeout=30)
-                except subprocess.TimeoutExpired: proc.kill()
-        finally:
-            log3.close()
+            raise SystemExit("tribblix: agent did NOT autostart on cold boot after retries")
     finally:
         try: reverse.close()
         except Exception: pass
@@ -970,7 +988,10 @@ done
 # at least verify the file the kernel needs exists.
 if [ -x /a/usr/sbin/devfsadm ]; then /a/usr/sbin/devfsadm -r /a 2>&1 | tail -3; else echo "no devfsadm in target (ok)"; fi
 echo "name_to_major present:"; ls -l /a/etc/name_to_major 2>&1
-touch /a/reconfigure
+# NOTE: we intentionally do NOT `touch /a/reconfigure`. Reconfigure forces a full boot-archive rebuild
+# + an immediate reboot on first boot ("Reboot required"), which stalls a single-boot verification. The
+# boot archive was already built correctly by `bootadm update-archive -R /a` below, and devfsadm runs
+# at every boot anyway, so the device config is complete without it.
 /usr/bin/rm -f /a/etc/svc/profile/generic.xml
 ln -s generic_limited_net.xml /a/etc/svc/profile/generic.xml 2>/dev/null || true
 mkdir -p /a/boot
