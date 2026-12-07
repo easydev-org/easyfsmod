@@ -925,6 +925,19 @@ echo "== /a size after cache clean =="; /usr/bin/du -sh /a 2>/dev/null
 echo "===== /a MOUNT STATE AFTER INSTALL ====="
 /usr/sbin/zfs list -o name,used,refer,mountpoint 2>&1
 /usr/bin/df -h /a 2>&1
+echo "===== SLIM: remove bytes no fs/mount/edit operation can touch (man/locale/docs) ====="
+# The appliance runs the agent + native fs tools (mkfs/mount/zpool/zfs/fsck). Localised manuals,
+# locale message catalogs, X11/docs/fonts and debug/include trees are dead weight — Tribblix does not
+# go through easyfsmod.slim (that is for the LSB distros), so trim the same categories here explicitly.
+# MEASURED on this image: usr/share/man ~31M, usr/share/locale ~8M, usr/lib/locale ~5.6M.
+for p in /a/usr/share/man /a/usr/share/locale /a/usr/lib/locale /a/usr/share/doc \
+         /a/usr/share/info /a/usr/share/X11 /a/usr/share/icons /a/usr/share/fonts \
+         /a/usr/share/help /a/usr/share/gtk-doc /a/usr/share/examples /a/usr/share/lib/help \
+         /a/usr/include /a/usr/lib/debug ; do
+  [ -e "$p" ] && { echo "slim rm $p"; /usr/bin/du -sh "$p" 2>/dev/null; /usr/bin/rm -rf "$p"; }
+done
+echo "== /a size after slim =="; /usr/bin/du -sh /a 2>/dev/null
+echo "-- /a top after slim --"; /usr/bin/du -s /a/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -12
 } > /tmp/inst.log 2>&1
 /usr/bin/wget -q -O /dev/null --post-file=/tmp/inst.log "http://10.0.2.2:%(hp)d/diag-install" 2>/dev/null || true
 /usr/bin/cat /tmp/inst.log
