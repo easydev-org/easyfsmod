@@ -938,6 +938,15 @@ for p in /a/usr/share/man /a/usr/share/locale /a/usr/lib/locale /a/usr/share/doc
 done
 echo "== /a size after slim =="; /usr/bin/du -sh /a 2>/dev/null
 echo "-- /a top after slim --"; /usr/bin/du -s /a/* 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -12
+# ZERO-FILL the freed blocks: UFS keeps deleted file bytes in the raw image (zstd then must compress
+# them). Writing a zero file over ALL free space turns those blocks into zeros, so the outer zstd of
+# the raw image compresses them to nothing. Then remove the filler (its blocks stay zero).
+echo "== zero-fill free space (so deleted bytes become 0, compressible) =="
+/usr/bin/dd if=/dev/zero of=/a/.zerofill bs=1048576 2>&1 | /usr/bin/tail -1 || true
+/usr/bin/sync
+/usr/bin/rm -f /a/.zerofill
+/usr/bin/sync
+echo "== /a after zero-fill =="; /usr/bin/df -h /a 2>/dev/null
 } > /tmp/inst.log 2>&1
 /usr/bin/wget -q -O /dev/null --post-file=/tmp/inst.log "http://10.0.2.2:%(hp)d/diag-install" 2>/dev/null || true
 /usr/bin/cat /tmp/inst.log
