@@ -483,6 +483,52 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                         auto_ok = True
                         break
                     con.pump(5)
+                if auto_ok:
+                    # ===== FileOS: TRIM the live installed disk via the agent (no reinstall, no sendkey) =====
+                    # The agent lets us run arbitrary commands as root on the booted image — exactly the
+                    # "boot the existing disk and edit it" path. First measure, then cut what never loads
+                    # by only keeping what q35-virtio needs, rebuild the boot archive, and zero-fill freed
+                    # space so the outer zstd shrinks. Each command's rc+output is logged for the CI log.
+                    def _ex(cline, t=600):
+                        try:
+                            rc,out = reverse.agent().exec(cline, timeout=t)
+                        except Exception as e:  # noqa
+                            return -1, repr(e)
+                        return rc, out
+                    say("phase3: measuring /usr /lib /kernel breakdown (via agent) ...")
+                    for probe in [
+                        "df -h /",
+                        "du -sk /usr /lib /kernel /platform /etc /var /opt 2>/dev/null",
+                        "du -sk /usr/* 2>/dev/null | sort -n | tail -12",
+                        "du -sk /lib/* 2>/dev/null | sort -n | tail -8",
+                        "du -sk /usr/share/* 2>/dev/null | sort -n | tail -10",
+                    ]:
+                        rc,out = _ex(probe)
+                        say("phase3 probe [%s] rc=%d:\n%s" % (probe, rc, out[:1500]))
+                    # SAFE aggressive cuts: localised docs/man already gone; now drop non-loading data that
+                    # the fs-editing appliance never touches. This is deterministic (not sendkey).
+                    say("phase3: applying FileOS trim ...")
+                    trim = (
+                        "rm -rf /usr/share/man /usr/share/doc /usr/share/info /usr/share/locale "
+                        "/usr/lib/locale /usr/share/icons /usr/share/fonts /usr/share/help "
+                        "/usr/share/examples /usr/include /usr/lib/debug /usr/share/gtk-doc "
+                        "/usr/dict /usr/share/lib/terminfo /usr/share/terminfo 2>/dev/null; "
+                        "rm -rf /opt/* 2>/dev/null; "
+                        "rm -rf /usr/lib/zap /usr/bin/zap /var/sadm /var/zap /etc/zap 2>/dev/null; "
+                        "echo trimmed-fileos"
+                    )
+                    rc,out = _ex(trim, t=1200)
+                    say("phase3 trim rc=%d: %s" % (rc, out[-300:]))
+                    rc,out = _ex("du -sk /usr /lib 2>/dev/null; df -h /", t=300)
+                    say("phase3 after-trim: %s" % out)
+                    # rebuild boot archive so the trimmed disk still boots
+                    rc,out = _ex("bootadm update-archive -R / 2>&1 | tail -4", t=600)
+                    say("phase3 update-archive rc=%d: %s" % (rc, out[-400:]))
+                    # zero-fill free space so freed blocks become 0 and the outer zstd crushes them
+                    rc,out = _ex("dd if=/dev/zero of=/.zf bs=1048576 2>/dev/null; sync; rm -f /.zf; sync; echo zerofill-done", t=1200)
+                    say("phase3 zerofill rc=%d: %s" % (rc, out[-200:]))
+                    rc,out = _ex("df -h /", t=120)
+                    say("phase3 final df: %s" % out)
                 try: reverse.agent().shutdown()
                 except Exception: pass
                 try: proc.wait(timeout=120)
