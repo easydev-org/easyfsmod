@@ -307,7 +307,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
     agent = fetch(AGENT_URL, work / "easyvm-agent")
     target = work / "tribblix.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "2") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
 
     http_port = _free_port()
     httpdir = work / "http"; httpdir.mkdir(parents=True, exist_ok=True)
@@ -1035,7 +1035,7 @@ def build_minimal(work: pathlib.Path) -> pathlib.Path:
     (httpdir / "boot.sh").chmod(0o644)
     target = work / "tribblix-min.raw"
     if not target.exists():
-        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "2") + "G", str(target)], check=True)
+        subprocess.run(["truncate", "-s", os.environ.get("TRIBBLIX_DISK_GIB", "1") + "G", str(target)], check=True)
 
     # Drive the WORKER over its serial console (sendkey) — proven to reach a root shell on this disk.
     # No dependency on the worker's baked-agent protocol (which differs in op support). QMP is used only
