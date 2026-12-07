@@ -3,7 +3,7 @@ name: e2e-hotplug
 # Formal hotplug e2e (普通 action, no control console): ONE long-lived q35 VM per OS, disks hot-added
 # as usb-storage over QMP and edited in turn — the "one VM, many disks" path. Covers the 5 appliances
 # that can run it:
-#   linux   -> ext4 (debian appliance, -kernel)
+#   linux   -> ext4 (alpine appliance, -kernel)
 #   freebsd -> ufs2 (rescue disk, q35 kernel with USB stack)
 #   netbsd  -> ffs2 (rescue disk, q35 kernel with USB stack)
 #   openbsd -> openbsd-ffs (firmware boot, GENERIC umass)
@@ -26,11 +26,11 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { os: linux,   fs: ext4,        disk: debian,  kernel: easyfsmod-debian-kernel,          kb: vmlinuz }
+          - { os: linux,   fs: ext4,        disk: alpine,  kernel: easyfsmod-alpine-kernel,          kb: vmlinuz }
           - { os: freebsd, fs: ufs2,        disk: freebsd, kernel: easyfsmod-freebsd-rescue-kernel,  kb: kernel }
           - { os: netbsd,  fs: ffs2,        disk: netbsd,  kernel: easyfsmod-netbsd-kernel,          kb: kernel }
           - { os: openbsd, fs: openbsd-ffs, disk: openbsd, kernel: "",                               kb: "" }
-          - { os: illumos, fs: illumos-zfs, disk: omnios,  kernel: "",                               kb: "" }
+          - { os: illumos, fs: illumos-zfs, disk: tribblix-min, kernel: "",                          kb: "" }
     steps:
       - uses: actions/checkout@v4
       - name: qemu + OVMF + 依赖

@@ -30,19 +30,19 @@ jobs:
           sudo chmod 666 /dev/kvm
           echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
           echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
-      - name: 准备 debian appliance 盘+内核
+      - name: 准备 alpine appliance 盘+内核
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          mkdir -p /tmp/e/debian
+          mkdir -p /tmp/e/alpine
           python3 - <<'PY'
           import os, pathlib, subprocess
           from easyvm.oci import Registry
-          d=pathlib.Path("/tmp/e/debian")
+          d=pathlib.Path("/tmp/e/alpine")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          got=pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst"))
-          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          target=d/"easyfsmod-debian.raw"
+          got=pathlib.Path(reg.pull("easyfsmod-alpine-disk", d/"easyfsmod-alpine-disk.raw.zst"))
+          reg.pull("easyfsmod-alpine-kernel", d/"vmlinuz")
+          target=d/"easyfsmod-alpine.raw"
           with open(got,"rb") as f: magic=f.read(4)
           if magic==b"\x28\xb5\x2f\xfd":
             subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
@@ -63,8 +63,8 @@ jobs:
           from easyfsmod import Editor
           # one q35 VM for the whole block; each disk is hot-plugged/edited/unplugged in turn.
           with Editor("/tmp/e/hpe", fs="ext4", hotplug=True,
-                      kernel="/tmp/e/debian/vmlinuz",
-                      appliance_disk="/tmp/e/debian/easyfsmod-debian.raw",
+                      kernel="/tmp/e/alpine/vmlinuz",
+                      appliance_disk="/tmp/e/alpine/easyfsmod-alpine.raw",
                       append="console=ttyS0 root=/dev/vda rw") as ed:
               for i, label in enumerate(["HP-A", "HP-B"]):
                   d = "/tmp/e/hpe/d%d.qcow2" % i
@@ -78,8 +78,8 @@ jobs:
                   ed.close("/tmp/e/hpe/out%d.raw" % i, format="raw", size_gib=1)
                   print("disk %d (%s) hot-edited in the same VM: %r" % (i, label, got))
           # reopen the produced raw in a fresh (non-hotplug) VM to prove it persisted
-          with Editor("/tmp/e/hpe", fs="ext4", kernel="/tmp/e/debian/vmlinuz",
-                      appliance_disk="/tmp/e/debian/easyfsmod-debian.raw",
+          with Editor("/tmp/e/hpe", fs="ext4", kernel="/tmp/e/alpine/vmlinuz",
+                      appliance_disk="/tmp/e/alpine/easyfsmod-alpine.raw",
                       append="console=ttyS0 root=/dev/vda rw") as ed:
               ed.open("/tmp/e/hpe/out1.raw", format="raw").mount()
               got = ed.read("/marker.txt").decode()

@@ -1,8 +1,8 @@
 name: images-and-e2e
 
-# 1. build-debian / build-freebsd：从 vendor tree 离线构建两个 appliance（只写 easyvm-agent + 开机 unit），
-#    发布到 ghcr。两个 job 各自 runner，避免一个 runner 上两套 128GiB 稀疏 raw + toolchain 累积爆盘。
-#    debian  : LXC debian tree → configure_guest(写文件) → 注入 agent → mke2fs 128GiB 稀疏 ext4
+# 1. build-alpine / build-freebsd：从 vendor tree 离线构建 appliance（只写 easyvm-agent + 开机 unit），
+#    发布到 ghcr。各 job 各自 runner，避免一个 runner 上多套 128GiB 稀疏 raw + toolchain 累积爆盘。
+#    alpine  : alpine minirootfs + apk 装 fs 工具 + agent + slim + mke2fs（Linux appliance）
 #    freebsd : FreeBSD release sets → FreeBSD toolchain makefs(UFS2) → 注入 agent → 稀疏 128G
 #    freebsd 的 toolchain（编译 clang/lld/makefs）在本仓库重做，不依赖其它仓库产物。
 # 2. e2e：拉回镜像，用 easyfsmod 真起 appliance 改盘（ext4 往返、zfs 池），在 KVM runner 上验证。
@@ -42,7 +42,7 @@ jobs:
           set -eu
           python3 images/build.py --appliance alpine --work "$PWD/img-alpine"
           ls -la img-alpine
-      - name: 取 Linux 内核（与 debian 同一 microvm-bzImage）
+      - name: 取 Linux 内核（共享 easyfsmod-debian-kernel，即 microvm-bzImage）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
@@ -75,62 +75,6 @@ jobs:
           path: |
             img-alpine/easyfsmod-alpine.raw.zst
             img-alpine/vmlinuz
-
-  build-debian:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    # DEBIAN 构建要 mknod（device_nodes 造 /dev/null），裸 runner 非特权会 Operation not permitted。
-    # 用 easyvm-client 容器（root + 工具 + 能 mknod），与 microvm 构建环境一致。
-    container:
-      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --cap-add NET_RAW --cap-add MKNOD
-    steps:
-      - uses: actions/checkout@v4
-      - name: 依赖（容器内 root，无 sudo）
-        run: |
-          set -eu
-          apt-get update
-          # Linux 内核编译依赖（kernel.py 用 make menuconfig/olddefconfig + gcc 编 7.3.7）
-          apt-get install -y qemu-utils zstd parted e2fsprogs \
-            build-essential bc libelf-dev libssl-dev libncurses-dev bison flex cpio xz-utils
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
-          python3 -m pip install --quiet -e .
-      - name: debian appliance
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: python3 images/build.py --appliance debian --work "$PWD/img-debian"
-      - name: Linux 内核（本仓库构建，不依赖 microvm）
-        env:
-          GITHUB_TOKEN: "${{ github.token }}"
-          EASYVM_WORK: ${{ github.workspace }}/img-debian
-        run: |
-          set -eu
-          # kernel.py 从 kernel.org 拉 7.3.7 源 + firecracker microvm config，编出 microvm-bzImage。
-          python3 easyfsmod/builder/kernel.py --work "$PWD/img-debian"
-      - name: 推 debian 镜像
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import os, pathlib, asyncio
-          from easyvm.oci import Registry
-          from easyvm.assets import push_many
-          w=pathlib.Path("img-debian")
-          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          asyncio.run(push_many(reg, [("easyfsmod-debian-disk", w/"easyfsmod-debian.raw.zst"),
-                                      ("easyfsmod-debian-kernel", w/"microvm-bzImage")]))
-          print("pushed debian")
-          PY
-      - name: 上传 debian appliance 盘+内核为 artifact（供 runtime-image 流水线取用）
-        uses: actions/upload-artifact@v4
-        with:
-          name: debian-appliance
-          # 传压缩盘 + 内核；runtime-image 解压后放进镜像，不重复去 ghcr 下。
-          path: |
-            img-debian/easyfsmod-debian.raw.zst
-            img-debian/microvm-bzImage
 
   build-freebsd-kernel:
     runs-on: ubuntu-24.04

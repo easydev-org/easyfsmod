@@ -1,10 +1,10 @@
 name: runtime-image
 
 # 构建 easyfsmod 运行时镜像（方案 2：内置 qemu + 一套 appliance 盘 + 内核，离线开箱即用）。
-# **两个独立镜像**：ghcr.io/easydev-org/easyfsmod:debian（ext4/xfs/btrfs）和 :freebsd（ufs/ufs2/zfs）。
+# **两个独立镜像**：ghcr.io/easydev-org/easyfsmod 的各 OS 镜像（alpine=Linux, freebsd, netbsd, openbsd, macos）。
 #
 # 盘的来源：不是这里独立去 ghcr 下，而是流水线喂——本 workflow 由 images-and-e2e 成功后触发
-# (workflow_run)，下载那次构建上传的 `debian-appliance` / `freebsd-appliance` artifact（盘 .raw.zst +
+# (workflow_run)，下载那次构建上传的 `alpine-appliance` / `freebsd-appliance` artifact（盘 .raw.zst +
 # 内核），解压后作为 build context 的 appliance/<appliance>/。每个镜像只 COPY 自己那一套
 # （--build-arg APPLIANCE=...）。workflow_dispatch 时退化为从 ghcr 拉已发布盘。
 
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "只构建某个 appliance（debian/freebsd/netbsd/omnios/alpine/openbsd/macos）；空=全部"
+        description: "只构建某个 appliance（alpine/freebsd/netbsd/openbsd/macos）；空=全部"
         required: false
         type: string
         default: ""
@@ -27,69 +27,6 @@ permissions:
   actions: read
 
 jobs:
-  debian-image:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'debian') }}
-    env:
-      APPLIANCE: debian
-    steps:
-      - uses: actions/checkout@v4
-      - name: 下载 debian appliance artifact（来自 images-and-e2e 的构建产物）
-        if: ${{ github.event_name == 'workflow_run' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: debian-appliance
-          path: appliance/debian
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-      - name: 手动触发时从 ghcr 拉盘（无构建产物可用）
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
-          python3 - <<'PY'
-          import os, pathlib
-          from easyvm.oci import Registry
-          d=pathlib.Path("appliance/debian"); d.mkdir(parents=True, exist_ok=True)
-          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian.raw.zst")
-          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          PY
-      - name: 归整 build context：解压盘成 8GiB 稀疏 raw + 内核统一为 vmlinuz
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import pathlib, subprocess
-          d = pathlib.Path("appliance/debian")
-          zst = d/"easyfsmod-debian.raw.zst"; target = d/"easyfsmod-debian.raw"
-          if zst.exists():
-              # MEASURED: oci.pull 会自动解压 `.zst` 但保留文件名，内容已是 raw；artifact 下载的才是真 zst。
-              # 用 magic 判断：28 b5 2f fd 才是 zstd，否则直接改名。
-              with open(zst,"rb") as f: magic=f.read(4)
-              if magic == b"\x28\xb5\x2f\xfd":
-                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
-                  zst.unlink()
-              else:
-                  zst.rename(target)
-          if not (d/"vmlinuz").exists():
-              for cand in ("microvm-bzImage","vmlinuz"):
-                  if (d/cand).exists(): (d/cand).rename(d/"vmlinuz"); break
-          assert target.exists() and (d/"vmlinuz").exists(), sorted(p.name for p in d.iterdir())
-          print("debian 就绪:", sorted(p.name for p in d.iterdir()))
-          PY
-      - name: docker build + push (:debian, :latest)
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          IMG=ghcr.io/easydev-org/easyfsmod
-          docker build --build-arg APPLIANCE=debian -t "$IMG:debian" -t "$IMG:latest" .
-          docker push "$IMG:debian"
-          docker push "$IMG:latest"
-          echo "pushed $IMG:debian + :latest"
-
   freebsd-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -128,7 +65,7 @@ jobs:
           d = pathlib.Path("appliance/freebsd")
           zst = d/"easyfsmod-freebsd.raw.zst"; target = d/"easyfsmod-freebsd.raw"
           if zst.exists():
-              # 同 debian：oci.pull 已解压（保留 .zst 名），按 magic 判断。
+              # 同其他：oci.pull 已解压（保留 .zst 名），按 magic 判断。
               with open(zst,"rb") as f: magic=f.read(4)
               if magic == b"\x28\xb5\x2f\xfd":
                   subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
@@ -203,55 +140,6 @@ jobs:
           docker build --build-arg APPLIANCE=netbsd -t "$IMG:netbsd" .
           docker push "$IMG:netbsd"
           echo "pushed $IMG:netbsd"
-
-  omnios-image:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'omnios') }}
-    env:
-      APPLIANCE: omnios
-    steps:
-      - uses: actions/checkout@v4
-      # illumos(OmniOS) appliance 由 omnios-image.yml 发布到 ghcr；无 kernel（盘自带 bootloader，
-      # q35+OVMF 固件启动）。这里只拉盘，解压成 easyfsmod-omnios.raw。
-      - name: 从 ghcr 拉 omnios 盘
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
-          python3 - <<'PY'
-          import os, pathlib
-          from easyvm.oci import Registry
-          d=pathlib.Path("appliance/omnios"); d.mkdir(parents=True, exist_ok=True)
-          reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
-          reg.pull("easyfsmod-omnios-disk", d/"easyfsmod-omnios.raw.zst")
-          PY
-      - name: 归整 build context：解压盘成 raw（omnios 无 kernel）
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import pathlib, subprocess
-          d = pathlib.Path("appliance/omnios")
-          zst = d/"easyfsmod-omnios.raw.zst"; target = d/"easyfsmod-omnios.raw"
-          if zst.exists():
-              with open(zst,"rb") as f: magic=f.read(4)
-              if magic == b"\x28\xb5\x2f\xfd":
-                  subprocess.run(["zstd","-d","-q","-f","--sparse",str(zst),"-o",str(target)],check=True)
-                  zst.unlink()
-              else:
-                  zst.rename(target)
-          assert target.exists(), sorted(p.name for p in d.iterdir())
-          print("omnios 就绪:", sorted(p.name for p in d.iterdir()))
-          PY
-      - name: docker build + push (:omnios)
-        env: { GITHUB_TOKEN: "${{ github.token }}" }
-        run: |
-          set -eu
-          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          IMG=ghcr.io/easydev-org/easyfsmod
-          docker build --build-arg APPLIANCE=omnios -t "$IMG:omnios" .
-          docker push "$IMG:omnios"
-          echo "pushed $IMG:omnios"
 
   alpine-image:
     runs-on: ubuntu-24.04

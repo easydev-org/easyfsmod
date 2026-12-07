@@ -1,7 +1,7 @@
 name: e2e-linux
 
 # 只验证 Linux 文件系统（ext4 / btrfs / xfs）的 raw/qcow2 盘：打开、mkfs、挂载、读、改、二次启动读回。
-# 用已发布到 ghcr 的 easyfsmod-debian-disk / -kernel（Linux appliance，带 easyvm-agent）。
+# 用已发布到 ghcr 的 easyfsmod-alpine-disk / -kernel（Linux appliance，带 easyvm-agent）。
 # 每个 fs：新建 qcow2 → mkfs → mount → 写文件 → ls 验证 → umount → 转 raw（稀疏）→ 二次启动读回。
 # 在 KVM runner 上真起 appliance（qemu user-net + easyvm-agent HTTP）。
 
@@ -43,21 +43,21 @@ jobs:
           echo "EASYFSMOD_ACCEL=kvm" >> "$GITHUB_ENV"
           echo "EASYFSMOD_CPU=host" >> "$GITHUB_ENV"
           test -r /dev/kvm && test -w /dev/kvm && echo "KVM 可用：/dev/kvm"
-      - name: 准备 debian appliance 盘+内核（easyfsmod 只认本地，e2e 自己拉）
+      - name: 准备 alpine appliance 盘+内核（easyfsmod 只认本地，e2e 自己拉）
         env: { GITHUB_TOKEN: "${{ github.token }}" }
         run: |
           set -eu
-          mkdir -p /tmp/e/debian
+          mkdir -p /tmp/e/alpine
           python3 - <<'PY'
           import os, pathlib
           from easyvm.oci import Registry
-          d=pathlib.Path("/tmp/e/debian")
+          d=pathlib.Path("/tmp/e/alpine")
           reg=Registry("ghcr.io","easydev-org/easyfsmod",token=os.environ["GITHUB_TOKEN"])
           import subprocess
-          got = pathlib.Path(reg.pull("easyfsmod-debian-disk", d/"easyfsmod-debian-disk.raw.zst"))
-          reg.pull("easyfsmod-debian-kernel", d/"vmlinuz")
-          # 确定地解压成 easyfsmod-debian.raw（不依赖 pull 的自动解压/命名）。
-          target = d/"easyfsmod-debian.raw"
+          got = pathlib.Path(reg.pull("easyfsmod-alpine-disk", d/"easyfsmod-alpine-disk.raw.zst"))
+          reg.pull("easyfsmod-alpine-kernel", d/"vmlinuz")
+          # 确定地解压成 easyfsmod-alpine.raw（不依赖 pull 的自动解压/命名）。
+          target = d/"easyfsmod-alpine.raw"
           with open(got, "rb") as f: magic = f.read(4)
           if magic == b"\x28\xb5\x2f\xfd":
             subprocess.run(["zstd","-d","-q","-f","--sparse",str(got),"-o",str(target)],check=True)
