@@ -530,7 +530,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                         "rm -rf /usr/lib/tpm /usr/lib/pcsc /usr/lib/print /usr/lib/ipf /usr/lib/pppd "
                         "/usr/lib/samba /usr/lib/smbsrv /usr/lib/inet 2>/dev/null; "
                         # big non-essential tool dirs
-                        "rm -rf /opt/* /usr/sadm /usr/ccs /usr/xpg4 2>/dev/null; "
+                        "rm -rf /usr/sadm /usr/ccs /usr/xpg4 2>/dev/null; find /opt -mindepth 1 -maxdepth 1 ! -name easyfsmod -exec rm -rf {} + 2>/dev/null; "
                         "rm -rf /usr/lib/zap /usr/bin/zap /var/sadm /var/zap /etc/zap 2>/dev/null; "
                         "echo trimmed-fileos"
                     )
@@ -564,6 +564,9 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
                     say("phase3 zerofill rc=%d: %s" % (rc, out[-200:]))
                     rc,out = _ex("df -h /", t=120)
                     say("phase3 final df: %s" % out)
+                    # VERIFY the agent survived the trims (it must be on disk for autostart next boot)
+                    rc,out = _ex("ls -l /opt/easyfsmod/bin/easyvm-agent /opt/easyfsmod/bin/agent-up.sh 2>&1; ls -l /lib/svc/manifest/site/easyvm-agent.xml 2>&1", t=60)
+                    say("phase3 agent-present check rc=%d: %s" % (rc, out))
                 try: reverse.agent().shutdown()
                 except Exception: pass
                 try: proc.wait(timeout=120)
@@ -1139,7 +1142,8 @@ EOF
   # build boot archive from the UFS root, then write the BIOS boot loader (pmbr + gptzfsboot)
   mkdir -p /a/platform/i86pc/amd64 2>/dev/null || true
   # ===== FileOS: drop /opt (no add-on software) and stray package/zone dirs =====
-  /usr/bin/rm -rf /a/opt /a/export/home /a/usr/share/zap 2>/dev/null || true
+  /usr/bin/rm -rf /a/export/home /a/usr/share/zap 2>/dev/null || true
+  # NOTE: do NOT rm -rf /a/opt — /a/opt/easyfsmod/bin holds the agent binary/manifest.
   # ===== FileOS: note on libfmevent =====
   # svc.startd logs "libfmevent.so.1 missing" but STILL reaches multiuser (the 96.9 MiB image boots and
   # the agent connects fine despite this warning). libfmevent is not in the live tree nor any core pkg,
