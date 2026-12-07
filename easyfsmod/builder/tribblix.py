@@ -925,6 +925,20 @@ echo "boot_archive:"; /usr/bin/ls -l /a/platform/i86pc/amd64/boot_archive 2>&1
 # remount target fs the way live_install does for next boot
 /usr/sbin/zfs set canmount=noauto rpool2/ROOT/tribblix 2>/dev/null || true
 /usr/sbin/zfs set mountpoint=/ rpool2/ROOT/tribblix 2>/dev/null || true
+# ---- report the resulting disk's boot layout so we can diagnose "disk won't boot" host-side ----
+{
+echo "===== TARGET BOOT DIAG ====="
+echo "-- zpool status --"; /usr/sbin/zpool status rpool2 2>&1
+echo "-- zpool get bootfs --"; /usr/sbin/zpool get bootfs rpool2 2>&1
+echo "-- prtvtoc target --"; /usr/sbin/prtvtoc /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
+echo "-- fdisk -W - target --"; /usr/sbin/fdisk -W - /dev/rdsk/${TARGET} 2>&1 | /usr/bin/head -40
+echo "-- /a/boot listing --"; /usr/bin/ls -la /a/boot 2>&1
+echo "-- bootadm list-bootloader --"; /sbin/bootadm list-bootloader -P rpool2 2>&1
+echo "--157MB /a/boot/loader & gptzfsboot exist? --"; /usr/bin/ls -l /a/boot/loader /a/boot/gptzfsboot /a/boot/pmbr 2>&1
+echo "===== END ====="
+} > /tmp/bootdiag.txt 2>&1
+/usr/bin/wget -q -O /dev/null --post-file=/tmp/bootdiag.txt "http://10.0.2.2:%(hp)d/diag-boot" 2>/dev/null || true
+/usr/bin/cat /tmp/bootdiag.txt
 sync
 echo BOOTSTRAP_DONE
 """ % {"extras": extras, "hp": http_port, "ap": agent_port, "tdev": tdev,
