@@ -110,6 +110,7 @@ jobs:
             img-tribblix/http/diag-dsk.txt
             img-tribblix/http/.reqlog
             img-tribblix/http/.setup_fetched
+            img-tribblix/tribblix.raw.zst
           include-hidden-files: true
           if-no-files-found: ignore
       - name: 推盘

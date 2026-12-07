@@ -283,10 +283,10 @@ def _qemu(work, iso, target, *, boot_from_disk: bool, accel, cpu, worker=None, u
             "-serial", "unix:%s,server=on,wait=off" % ser_path,
             "-monitor", "unix:%s,server=on,wait=off" % mon_path,
             "-display", "none", "-no-reboot"]
-    if boot_from_disk:
-        # Keep the VM PAUSED on a guest reset instead of exiting, so if the installed disk fails to
-        # boot (panic / loader error / reboot) we can still screendump what is on the VGA console.
-        cmd.append("-no-shutdown")
+    # NOTE: deliberately NO "-no-shutdown". A freshly-installed illumos updates its boot archive and
+    # REBOOTS on first boot. With -no-reboot the qemu EXITS on that reset (clean), and phase2/phase3
+    # then relaunch a fresh qemu for the next boot — that retry loop is how we survive the first-boot
+    # reboot. Adding -no-shutdown would instead FREEZE qemu at the "rebooting..." screen forever.
     log = open(work / ("console_%s.log" % ("worker" if worker else ("boot" if boot_from_disk else "inst"))), "wb")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     con = _Console(mon_path, ser_path); con.connect(); con.log = log
@@ -412,7 +412,7 @@ def build_appliance(work: pathlib.Path, minimal: bool = False) -> pathlib.Path:
             proc, con, log2 = _qemu(work, iso, target, boot_from_disk=True, accel=accel, cpu=cpu, uefi=_disk_uefi)
             try:
                 exited = False
-                for _t in (20, 20, 20, 20, 20, 20, 20):   # up to 140s per boot, shot each 20s
+                for _t in (20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20):   # up to 240s per boot
                     con.pump(_t)
                     if proc.poll() is not None:
                         con.dbgshot(work, "05a_boot_exited_%d" % _boot)
@@ -809,8 +809,13 @@ if [ "%(use_ufs)s" = "1" ]; then
   # a single Solaris partition (this is what gptzfsboot/installboot needs — without it the MBR boot
   # hangs at "Booting from Hard Disk..."), THEN carve VTOC slices 0 (root) + 8 (boot) inside it.
   DISK="/dev/rdsk/${TARGET}s2"
+  # WIPE any stale label/GPT from a reused target so fdisk -B/prtvtoc don't read inconsistent geometry
+  # (a stale GPT is a known source of I/O errors / wrong slice ends). Zero the first and last 1 MiB.
+  echo "-- wipe stale label (first+last 1MiB) --"
+  /usr/bin/dd if=/dev/zero of=/dev/rdsk/${TARGET}s2 bs=512 count=2048 2>&1 | /usr/bin/tail -1
   echo "-- fdisk -B (MBR Solaris partition) --"
   /sbin/fdisk -B /dev/rdsk/${TARGET}p0 2>&1
+  /usr/sbin/devfsadm 2>/dev/null || true
   /usr/sbin/prtvtoc "$DISK" 2>/dev/null | /usr/bin/grep -v '^\*' > /tmp/tf
   echo "-- prtvtoc after fdisk --"; /usr/bin/cat /tmp/tf
   START0=$(/usr/bin/awk '{ if ($1 == "8") print $5}' /tmp/tf)
@@ -828,6 +833,14 @@ if [ "%(use_ufs)s" = "1" ]; then
   /usr/sbin/mount /dev/dsk/${TARGET}s0 /a 2>&1
   echo "===== MOUNT CHECK (UFS on /a) ====="
   /usr/bin/df -h /a 2>&1
+  # WRITE TEST: prove the UFS can take a large write without I/O error BEFORE we lay down 300MB of
+  # packages (a bad label/slice shows up here, not 20 minutes later).
+  echo "-- write test (200MB) --"
+  if /usr/bin/dd if=/dev/zero of=/a/.wtest bs=1048576 count=200 2>&1 | /usr/bin/tail -1 && /usr/bin/sync; then
+    echo "write test OK"; /usr/bin/rm -f /a/.wtest
+  else
+    echo "WRITE TEST FAILED (UFS I/O error)"; /usr/bin/rm -f /a/.wtest
+  fi
   mkdir -p /a/var/sadm/pkg /a/export
 else
   zpool set failmode=continue rpool2 2>/dev/null || true
