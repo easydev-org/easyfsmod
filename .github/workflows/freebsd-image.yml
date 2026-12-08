@@ -1,0 +1,84 @@
+name: freebsd-image
+
+# 构建并发布 FreeBSD appliance（盘 + 内核），只手动触发。照 netbsd-image.yml，但内核直接复用
+# 已发布的 freebsd-kern.bin（PVH，无固件），不再交叉编译。
+#   easyfsmod-freebsd-kernel  freebsd-kern.bin
+#   easyfsmod-freebsd-disk    appliance 盘（base+etc sets → makefs UFS2 → 注入 agent → 稀疏）
+# 全程离线。makefs 复用 FreeBSD toolchain（写 SBLOCK_UFS2 的 UFS2，FreeBSD 的锁）。
+#
+# 这是 easy-vm 两个 BSD guest（freebsd-minimal / netbsd-minimal）造盘的前提：
+# easyfsmod 的 fs=ufs2 家族(bsd) 用这个 appliance 的 newfs 来 mkfs 目标盘。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # 和 netbsd 一致：构建在 easyvm-client 容器（ROOT）里——root 解包 FreeBSD sets → owner 正确；
+    # 且需要 FreeBSD toolchain 的 makefs（--pull 复用已发布 artifact）。
+    container:
+      image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --cap-add NET_RAW --cap-add MKNOD
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依赖（容器内 root）
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y qemu-utils zstd parted e2fsprogs
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyvm-client.git@main"
+          python3 -m pip install --quiet -e .
+      - name: 拉 FreeBSD toolchain（只为拿 makefs；--pull 复用已发布 artifact）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_PUBLISH_REPOSITORY: easydev-org/easyfsmod
+        run: |
+          set -eu
+          python3 easyfsmod/builder/freebsd-toolchain.py --work "$PWD/img-fbsd" --pull
+      - name: 构建 freebsd appliance（sets + toolchain makefs + 注入 agent）
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          EASYVM_WORK: ${{ github.workspace }}/img-fbsd
+        run: python3 images/build.py --appliance freebsd --work "$PWD/img-fbsd"
+      - name: 拉已发布的 freebsd-kern.bin（PVH 内核，复用 easyvm-microvm 的）
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib
+          from easyvm.oci import Registry
+          dst = pathlib.Path("img-fbsd/freebsd-kern.bin")
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          for repo in ("easydev-org/easyvm-microvm", "easydev-org/easyfsmod"):
+              try:
+                  reg = Registry("ghcr.io", repo, token=os.environ["GITHUB_TOKEN"])
+                  reg.pull("freebsd-kern.bin", dst)
+                  print("kernel pulled from", repo); break
+              except Exception as e:
+                  print("no kernel in", repo, ":", e)
+          assert dst.exists() and dst.stat().st_size > 0, "no freebsd-kern.bin found"
+          print("kernel:", dst.stat().st_size, "bytes")
+          PY
+      - name: 推 freebsd 盘 + 内核
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os, pathlib, asyncio
+          from easyvm.oci import Registry
+          from easyvm.assets import push_many
+          w = pathlib.Path("img-fbsd")
+          reg = Registry("ghcr.io", "easydev-org/easyfsmod", token=os.environ["GITHUB_TOKEN"])
+          asyncio.run(push_many(reg, [("easyfsmod-freebsd-disk", w / "easyfsmod-freebsd.raw.zst"),
+                                      ("easyfsmod-freebsd-kernel", w / "freebsd-kern.bin")]))
+          print("pushed freebsd disk+kernel")
+          PY
