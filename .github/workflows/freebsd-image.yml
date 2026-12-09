@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-freebsd:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     # 和 netbsd 一致：构建在 easyvm-client 容器（ROOT）里——root 解包 FreeBSD sets → owner 正确；
     # 且需要 FreeBSD toolchain 的 makefs（--pull 复用已发布 artifact）。

@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build-alpine:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     # chroot apk needs root + mknod; the same easyvm-client container as debian.
     container:
@@ -77,7 +77,7 @@ jobs:
             img-alpine/vmlinuz
 
   build-freebsd-kernel:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     # 裸 runner（非容器）：toolchain artifact 的 obj 路径是 /home/runner/...，裸 runner 的 $PWD 与之
     # 一致，buildkernel 才能复用 toolchain（容器 /__w 路径会失配 → config not found）。
@@ -124,7 +124,7 @@ jobs:
 
   build-freebsd-rescue:
     needs: [build-freebsd-kernel]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     container:
       image: ghcr.io/easydev-org/easyvm-client:${{ vars.EASYVM_CLIENT_TAG || 'v0.0.5' }}
@@ -187,7 +187,7 @@ jobs:
 
   build-freebsd:
     needs: [build-freebsd-kernel]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     # = 和 microvm 原版一致：整个构建在 easyvm-client 容器（ROOT）里 =====================
     # root 解包 FreeBSD sets → /etc/login.conf 等 owner 天然 root（无 login.conf 问题）；makefs 也 root。

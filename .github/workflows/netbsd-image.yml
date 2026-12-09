@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-netbsd-kernel:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +48,7 @@ jobs:
 
   build-netbsd:
     needs: [build-netbsd-kernel]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     # 和 microvm 一致：构建在 easyvm-client 容器（ROOT）里——root 解包 NetBSD sets → owner 正确；
     # 且需要 FreeBSD toolchain 的 makefs（--pull 复用已发布 artifact，写 SBLOCK_UFS2 的 UFS2）。

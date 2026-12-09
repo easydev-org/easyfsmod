@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   freebsd-image:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'freebsd') }}
     env:
@@ -89,7 +89,7 @@ jobs:
           echo "pushed $IMG:freebsd"
 
   netbsd-image:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'netbsd') }}
     env:
@@ -142,7 +142,7 @@ jobs:
           echo "pushed $IMG:netbsd"
 
   alpine-image:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'alpine') }}
     env:
@@ -190,7 +190,7 @@ jobs:
           echo "pushed $IMG:alpine"
 
   openbsd-image:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'openbsd') }}
     env:
@@ -238,7 +238,7 @@ jobs:
           echo "pushed $IMG:openbsd"
 
   macos-image:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.only == '' || inputs.only == 'macos') }}
     env:
