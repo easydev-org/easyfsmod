@@ -26,11 +26,11 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { os: linux,   fs: ext4,        disk: alpine,  kernel: easyfsmod-alpine-kernel,          kb: vmlinuz }
+          - { os: linux,   fs: ext4,        disk: debian,  kernel: easyfsmod-debian-kernel,          kb: vmlinuz }
           - { os: freebsd, fs: ufs2,        disk: freebsd, kernel: easyfsmod-freebsd-rescue-kernel,  kb: kernel }
           - { os: netbsd,  fs: ffs2,        disk: netbsd,  kernel: easyfsmod-netbsd-kernel,          kb: kernel }
           - { os: openbsd, fs: openbsd-ffs, disk: openbsd, kernel: "",                               kb: "" }
-          - { os: illumos, fs: illumos-zfs, disk: tribblix-min, kernel: "",                          kb: "" }
+          - { os: illumos, fs: illumos-zfs, disk: omnios, kernel: "",                                kb: "" }
     steps:
       - uses: actions/checkout@v4
       - name: qemu + OVMF + 依赖
