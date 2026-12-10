@@ -42,11 +42,15 @@ IMAGES = {
     "openbsd-ffs": ("openbsd", "", ""),
     # DragonFly BSD 用 q35+OVMF 从盘自引导（无 kernel）。根是 HAMMER2（原生根），/boot 在 UFS。
     # 盘内用 DragonFly 自己的 newfs_hammer2/newfs_ufs/mount 等原生工具（设备名 /dev/daN / /dev/sdN）。
+    # BETA hotplug: DragonFly 6.4 的 xhci 驱动不枚举 QEMU xhci 盘 -> 用 USB2(ehci)，且只在 ehci 下
+    # 运行时热插拔可用（editor 默认 usb_ctrl=usb-ehci for dragonfly）。
     "dragonfly-hammer2": ("dragonfly", "", ""),
     "dragonfly-ufs":     ("dragonfly", "", ""),
     # Oracle Solaris 11.4 用 q35+OVMF 从盘自引导（ZFS rpool 根）。appliance 盘是完整 Solaris 系统，
     # 带 zpool/zfs/zdb/format 等原生工具。注意：Solaris 的 vtionet 驱动不认 qemu virtio-net-pci，
     # 所以 launch.py 对 solaris 用 e1000 网卡（见 Appliance(nic=...)）。
+    # BETA hotplug: Solaris 11.4 xhci 不枚举 QEMU 盘；用 USB2(ehci) 可识别 boot 时静态挂的盘，但
+    # 运行时 device_add 不被 devfsadm 感知（editor 默认 usb_ctrl=usb-ehci for solaris）。
     "solaris-zfs": ("solaris", "", ""),
     "solaris-ufs": ("solaris", "", ""),
 }
