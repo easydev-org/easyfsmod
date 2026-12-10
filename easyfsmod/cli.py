@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="工作目录（qemu 临时文件、镜像缓存）")
     ap.add_argument("--fs", required=True,
                     choices=["ext4", "xfs", "btrfs", "ufs", "ufs2", "zfs", "ffs", "ffs2",
-                             "illumos-zfs", "illumos-ufs", "openbsd-ffs", "apfs",
+                             "illumos-zfs", "illumos-ufs", "openbsd-ffs", "solaris-zfs", "solaris-ufs", "apfs",
                              "ext4-alpine", "xfs-alpine", "btrfs-alpine"],
                     help="目标盘的文件系统，决定用哪个 appliance（debian/freebsd/openbsd/omnios/macos/alpine）")
     ap.add_argument("--source", required=True, help="要编辑的盘（qcow2/raw）")

@@ -36,6 +36,11 @@ IMAGES = {
     "illumos-ufs": ("omnios", "", ""),
     # OpenBSD 用 q35+OVMF 从盘自引导（无 kernel）。根用 OpenBSD 自己的 newfs(FFS 4.2BSD)。
     "openbsd-ffs": ("openbsd", "", ""),
+    # Oracle Solaris 11.4 用 q35+OVMF 从盘自引导（ZFS rpool 根）。appliance 盘是完整 Solaris 系统，
+    # 带 zpool/zfs/zdb/format 等原生工具。注意：Solaris 的 vtionet 驱动不认 qemu virtio-net-pci，
+    # 所以 launch.py 对 solaris 用 e1000 网卡（见 Appliance(nic=...)）。
+    "solaris-zfs": ("solaris", "", ""),
+    "solaris-ufs": ("solaris", "", ""),
     # APFS 用「最小 macOS Recovery 启动盘」当 appliance（q35 + OpenCore + OVMF + AppleSMC）。
     # Recovery 只做一件事：同步 mount 已有 APFS 卷 → 起 darwin agent → host 用 file 读写。
     # 它不是安装流程（不做 startosinstall / erase），只是一个最小的 macOS 用户态。
@@ -104,9 +109,9 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
     """
     kern_name = "vmlinuz" if appliance in ("debian", "alpine") else "kernel"
     raw_name = "easyfsmod-%s.raw" % appliance
-    # firmware appliances (openbsd/illumos/omnios/macos) have NO kernel artifact: the appliance disk
-    # carries its own bootloader (or, for macos, is a patched Recovery booted by OpenCore+OVMF).
-    needs_kernel = appliance not in ("openbsd", "illumos", "omnios", "macos")
+    # firmware appliances (openbsd/illumos/omnios/solaris/macos) have NO kernel artifact: the appliance
+    # disk carries its own bootloader (or, for macos, is a patched Recovery booted by OpenCore+OVMF).
+    needs_kernel = appliance not in ("openbsd", "illumos", "omnios", "solaris", "macos")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)

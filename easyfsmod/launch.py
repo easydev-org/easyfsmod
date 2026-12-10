@@ -41,9 +41,15 @@ class Appliance:
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
                  macos_assets: dict | None = None,
                  macos_bootstrap: pathlib.Path | str | None = None,
-                 hotplug_usb: bool = False):
+                 hotplug_usb: bool = False,
+                 nic: str | None = None):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
+        # nic: override the agent-facing NIC device model. Defaults to virtio-net-pci (q35) else
+        # virtio-net-device (microvm). Solaris 11.4 ships a `vtionet` driver that does NOT attach to
+        # qemu's virtio-net-pci (silently no network -> the reverse agent never dials out), so its
+        # appliance passes nic="e1000" and the guest gets a plain e1000gN that ipadm/NWAM DHCPs.
+        self.nic = nic
         # hotplug_usb: q35 + one xHCI controller, and the TARGET disk is NOT attached at boot — it is
         # hot-added later as `usb-storage` via QMP (see hotplug_disk). This is the "one VM, many disks"
         # mode. `target` may be None in this mode.
@@ -139,7 +145,7 @@ class Appliance:
         q35 = self._machine().startswith("q35")
         # On q35 the bus is PCIe, so devices are virtio-*-pci; on microvm they are virtio-*-device (MMIO).
         blk = "virtio-blk-pci" if q35 else "virtio-blk-device"
-        net = "virtio-net-pci" if q35 else "virtio-net-device"
+        net = self.nic or ("virtio-net-pci" if q35 else "virtio-net-device")
         extra = list(self.extra)
         if q35 and self.hotplug_usb:
             # ONE xHCI controller at boot; then disks are hot-added/removed as usb-storage on bus
@@ -216,7 +222,7 @@ class Appliance:
             "-device", "virtio-blk-pci,drive=appl,bootindex=0",
             # the agent's channel
             "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d" % (self.host_port, self.agent_port),
-            "-device", "virtio-net-pci,netdev=agentnet",
+            "-device", "%s,netdev=agentnet" % (self.nic or "virtio-net-pci"),
         ]
         extra = list(self.extra)
         if self.hotplug_usb:

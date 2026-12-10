@@ -343,10 +343,10 @@ class Editor:
             # (debian/alpine) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs) — the
             # machine is q35 for all, since the xHCI controller is a PCI device.
             machine = "q35,accel=kvm,vmport=off"
-            if self._appliance_name in ("openbsd", "illumos", "omnios"):
+            if self._appliance_name in ("openbsd", "illumos", "omnios", "solaris"):
                 boot_mode = "firmware"
-        elif self._appliance_name in ("openbsd", "illumos", "omnios"):
-            # 这两个没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
+        elif self._appliance_name in ("openbsd", "illumos", "omnios", "solaris"):
+            # 这些没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
             machine = "q35,accel=kvm,vmport=off"
         elif self._appliance_name == "macos":
@@ -369,7 +369,9 @@ class Editor:
                              accel=self._accel, cpu=self._cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
                              macos_assets=self._macos_assets, macos_bootstrap=macos_bootstrap,
-                             hotplug_usb=self.hotplug)
+                             hotplug_usb=self.hotplug,
+                             # Solaris 11.4's vtionet does not attach to qemu virtio-net-pci; use e1000.
+                             nic=("e1000" if self._appliance_name == "solaris" else None))
         if self._appliance_name == "macos":
             # MEASURED (easyvm-macos): Recovery takes up to ~25 minutes from power-on to its network
             # being up ("BOOT_BUDGET = 25*60"). Under user-net the agent only answers after the bootstrap
