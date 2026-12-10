@@ -65,12 +65,12 @@ class Editor:
         self._partition = partition
         self._resolved_device: str | None = None
         from .images import image_for
-        self._appliance_name = image_for(fs)["appliance"]   # alpine / freebsd / netbsd / openbsd / dragonfly / omnios / solaris
-        # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（alpine 对应 ext4/xfs/btrfs，
+        self._appliance_name = image_for(fs)["appliance"]   # debian / freebsd / netbsd / openbsd / dragonfly / omnios / solaris
+        # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
         self._omnis_roots = None
         if kernel is None or appliance_disk is None or append is None:
-            # openbsd/illumos/omnios/dragonfly/solaris/alpine pass no kernel (firmware-booted);
+            # openbsd/illumos/omnios/dragonfly/solaris/debian pass no kernel (firmware-booted);
             # appliance_paths returns (disk, None) for them, so auto-resolving gives the caller the disk.
             from .images import image_for, appliance_paths
             spec = image_for(fs)
@@ -270,7 +270,7 @@ class Editor:
         elif app == "freebsd":
             # rescue-only FreeBSD has no grep/xargs; plain `ls` lists the USB SCSI disks as /dev/daN.
             cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
-        else:  # linux / alpine
+        else:  # linux / debian
             cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
         code, out = self.run(cmd)
         if code != 0:
@@ -309,13 +309,13 @@ class Editor:
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
         if self.hotplug:
             # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Firmware-boot OSes
-            # (openbsd/illumos/dragonfly/solaris/alpine) keep their own bootloader (boot_mode="firmware");
+            # (openbsd/illumos/dragonfly/solaris/debian) keep their own bootloader (boot_mode="firmware");
             # direct-boot ones (none now) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs)
             # — the machine is q35 for all, since the xHCI controller is a PCI device.
             machine = "q35,accel=kvm,vmport=off"
-            if self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "alpine"):
+            if self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "debian"):
                 boot_mode = "firmware"
-        elif self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "alpine"):
+        elif self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "debian"):
             # 这些没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
             machine = "q35,accel=kvm,vmport=off"
@@ -377,11 +377,12 @@ class Editor:
     def _ensure_mkfs_tool(self) -> None:
         """确保 guest 里有该 fs 的 mkfs 工具。
 
-        Linux appliance 现在是 Alpine（firmware 自引导），mkfs 工具在构建期已烘焙进盘
-        （appliance_alpine.py：e2fsprogs 等），所以只需「检查存在否则报错」——盘已最小化，无包管理器可言。
-        BSD（freebsd/netbsd/openbsd/dragonfly）的 newfs/zpool 在 base 里，不用装。
+        Linux appliance 现在是一台完整 Debian（firmware 自引导，有 apt）。ext4/xfs/btrfs 的工具
+        大多在构建期已装（debootstrap --include e2fsprogs/xfsprogs/btrfs-progs）；缺的在 guest 里
+        apt 装一次（写进 appliance 盘 rw，幂等）。BSD（freebsd/netbsd/openbsd/dragonfly）与
+        Solaris/illumos 的 newfs/zpool/newfs_hammer2 在 base 里，不用装。
         """
-        # fs -> Alpine 需要的包（None 表示 BSD base 自带）。Alpine 盘构建期已装好，故这里只检查。
+        # fs -> 需要的 Debian 包（None 表示目标 OS 自带，无需 apt）。
         need = {"ext4": "e2fsprogs", "btrfs": "btrfs-progs", "xfs": "xfsprogs",
                 "ufs": None, "ufs2": None, "zfs": None,
                 "ffs": None, "ffs2": None, "hammer2": None,
@@ -390,13 +391,16 @@ class Editor:
                 "solaris-zfs": None, "solaris-ufs": None}.get(self.fs)
         if not need:
             return
-        # alpine (唯一 Linux appliance): the fs tools are BAKED INTO the appliance at build time
-        # (appliance_alpine.py), so there is nothing to install — just verify the tool is present.
-        if self._appliance_name == "alpine":
-            self._must("command -v mkfs.%s >/dev/null 2>&1" % self.fs,
-                       "check mkfs.%s present in alpine appliance" % self.fs, timeout=60)
+        if self._appliance_name == "debian":
+            # complete Debian: install the mkfs tool if absent (apt), then verify. Idempotent.
+            self._must("command -v mkfs.%s >/dev/null 2>&1 || "
+                       "(export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null 2>&1; "
+                       "apt-get install -y --no-install-recommends %s >/dev/null 2>&1); "
+                       "command -v mkfs.%s >/dev/null 2>&1"
+                       % (self.fs, need, self.fs),
+                       "ensure mkfs.%s in debian appliance" % self.fs, timeout=15 * 60)
             return
-        # 理论上不会到这里（已无 debian appliance）；保留 fallback 以防将来加回包管理型 appliance。
+        # fallback: just verify (should not be reached for the current appliance set).
         self._must("command -v mkfs.%s >/dev/null 2>&1" % self.fs,
                    "确保 mkfs.%s 工具" % self.fs, timeout=5 * 60)
 

@@ -19,12 +19,13 @@ import pathlib
 
 # fs -> (appliance, 内核文件名, append 行)
 IMAGES = {
-    # Linux appliance = Alpine 3.20 + q35/OVMF firmware 自引导（GPT: ESP+GRUB + ext4 根），和
-    # openbsd/illumos/solaris 同一类 firmware appliance（无 kernel / 无 -append）。根盘内置
-    # openrc + dhcpcd + e2fsprogs 等；xfs/btrfs 的 mkfs 工具需盘里已带（editor 会先检查）。
-    "ext4":  ("alpine", "", ""),
-    "xfs":   ("alpine", "", ""),
-    "btrfs": ("alpine", "", ""),
+    # Linux appliance = COMPLETE Debian + q35/OVMF firmware 自引导（GPT: ESP+GRUB + ext4 root），和
+    # openbsd/illumos/dragonfly/solaris 同一类 firmware appliance（无 kernel / 无 -append）。完整
+    # Debian（debootstrap trixie：apt/dpkg/chroot/mount + 全套用户态），也可当 chrootos 底座。
+    # xfs/btrfs 的 mkfs 工具在构建期已装；缺的由 editor 在 guest 里 apt 装。
+    "ext4":  ("debian", "", ""),
+    "xfs":   ("debian", "", ""),
+    "btrfs": ("debian", "", ""),
     # FreeBSD 用 PVH 内核直接启动，根用 vtbd0（virtio-blk 的 FreeBSD 名），控制台是 comconsole。
     # （Linux 的 root=/dev/vda console=ttyS0 写法 FreeBSD 不认，会停在 mountroot> 提示符。）
     "ufs":   ("freebsd", "kernel",  "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"),
@@ -69,11 +70,11 @@ def appliance_paths(appliance: str, work: pathlib.Path | str | None = None) -> t
       2) $EASYFSMOD_APPLIANCE_DIR/<appliance>/...  （运行时镜像内置）
     都给不出就报错，提示“需要本地 appliance 盘+内核”（部署期提供，不由库拉取）。
     """
-    kern_name = "vmlinuz" if appliance in ("debian",) else "kernel"
+    kern_name = "kernel"
     raw_name = "easyfsmod-%s.raw" % appliance
-    # firmware appliances (openbsd/illumos/omnios/dragonfly/solaris/alpine) have NO kernel artifact:
+    # firmware appliances (debian/openbsd/illumos/omnios/dragonfly/solaris) have NO kernel artifact:
     # the appliance disk carries its own bootloader (GRUB/loader/bootx64 etc.).
-    needs_kernel = appliance not in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "alpine")
+    needs_kernel = appliance not in ("debian", "openbsd", "illumos", "omnios", "dragonfly", "solaris")
     roots = []
     if work is not None:
         roots.append(pathlib.Path(work) / appliance)
