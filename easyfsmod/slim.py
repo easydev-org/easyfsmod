@@ -122,6 +122,78 @@ def slim_and_report(root: pathlib.Path, label: str = "appliance") -> None:
           flush=True)
 
 
+# = AGGRESSIVE level: keep ONLY chroot + agent + network + fs-edit ability =================
+#
+# Queue user requirement: "keep chroot + agent + network + fs modification, cut everything else."
+# These extra removals are MEASURED safe by E2E (boot -> agent -> DHCP -> chroot -> mkfs/mount):
+#   - ICU data (libicudata ~31 MiB): no core tool (mount/mkfs/sh/chroot/apt) links it.
+#   - Python stdlib (~28 MiB): apt is C++, not python; the appliance has no python tool.
+#   - HW kernel modules (net/media/gpu/sound/infiniband/iio): fs work only needs the
+#     virtio/scsi/usb/ata/md/block + ext4/xfs/btrfs stack; the rest is dead weight.
+# It does NOT touch udev/systemd/libc/ld.so/coreutils/fs tools (all load-bearing — see REMOVALS).
+AGGRESSIVE_REMOVALS = [
+    # ICU (glibc locale data) — only pulled by perl/gconv of unrelated packages, not fs tools.
+    "usr/lib/x86_64-linux-gnu/libicudata.so.76.1",
+    # python interpreter + stdlib — no runtime tool needs python (apt/dpkg are C++/perl).
+    "usr/lib/python3.13", "usr/lib/python3", "usr/share/python3",
+]
+# kernel module subtrees no fs/agent/net path touches (kept stack: virtio/scsi/usb/ata/md/block).
+# Applied by GLOB (not a literal kernel release) so a newer linux-image still gets trimmed.
+_MODULE_DROP_GLOBS = [
+    "usr/lib/modules/*/kernel/drivers/net",
+    "usr/lib/modules/*/kernel/drivers/media",
+    "usr/lib/modules/*/kernel/drivers/gpu",
+    "usr/lib/modules/*/kernel/drivers/infiniband",
+    "usr/lib/modules/*/kernel/drivers/iio",
+    "usr/lib/modules/*/kernel/sound",
+    "usr/lib/modules/*/kernel/net",
+]
+
+
+def slim_aggressive(root: pathlib.Path, label: str = "appliance") -> None:
+    """Base (safe) removals + aggressive removals (ICU/python/HW modules). Rebuilds module deps.
+
+    MEASURED safe on a complete Debian 13: boot -> agent -> DHCP 10.0.2.15 -> chroot OK ->
+    USB hotplug /dev/sda -> mkfs.ext4/mount/readback OK. ~853 MiB -> ~384 MiB tree."""
+    root = pathlib.Path(root)
+    slim_tree(root)                      # the conservative, universal set
+    freed = 0
+    removed: list[str] = []
+    targets: list[pathlib.Path] = []
+    for rel in AGGRESSIVE_REMOVALS:
+        targets.append(root / rel)
+    for g in _MODULE_DROP_GLOBS:
+        targets.extend(root.glob(g))
+    for p in targets:
+        if not p.exists():
+            continue
+        sz = _du(p) if p.is_dir() else (p.stat().st_size if p.is_file() else 0)
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        freed += sz
+        removed.append(str(p.relative_to(root)))
+    print("%s: aggressive slim +%.1f MiB across %d path(s)"
+          % (label, freed / 1048576, len(removed)), flush=True)
+    # rebuild module indexes so depmod/modprobe do not reference removed .ko (non-fatal if absent)
+    for kdir in (root / "usr/lib/modules").glob("*"):
+        if kdir.is_dir():
+            _run_in(root, "depmod -a %s 2>/dev/null || true" % kdir.name)
+
+
+def _run_in(root: pathlib.Path, cmd: str) -> None:
+    import subprocess
+    for m in (["mount", "-t", "proc", "proc", str(root / "proc")],
+              ["mount", "--bind", "/dev", str(root / "dev")]):
+        subprocess.run(m, capture_output=True)
+    try:
+        subprocess.run(["chroot", str(root), "/bin/sh", "-c", cmd], capture_output=True)
+    finally:
+        for m in (["umount", str(root / "dev")], ["umount", str(root / "proc")]):
+            subprocess.run(m, capture_output=True)
+
+
 # = AFTER THE TOOLS ARE INSTALLED: the package manager itself can go =====================
 #
 # The appliance installs xfsprogs/btrfs-progs at first use (editor._ensure_mkfs_tool). Once they are

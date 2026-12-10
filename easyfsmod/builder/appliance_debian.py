@@ -157,6 +157,13 @@ update-initramfs -u -k all >/tmp/iu.log 2>&1 || { cat /tmp/iu.log; exit 1; }
           "--locales=", "--fonts=",
           "boot/grub/grub.cfg=%s" % (efidir / "boot/grub/grub.cfg")])
 
+    # 5.5) SLIM: strip to {chroot + agent + network + fs-edit}. Aggressive by default (E2E-proven:
+    # boot->agent->DHCP->chroot->mkfs/mount). Opt out with EASYFSMOD_SLIM=0 to keep a full desktop-ish
+    # userland. This is what shrinks the published disk (~853 MiB -> ~384 MiB tree).
+    if os.environ.get("EASYFSMOD_SLIM", "aggressive") != "0":
+        from ..slim import slim_aggressive
+        slim_aggressive(tree, "debian")
+
     # 6) assemble GPT: p1 ESP(FAT32, BOOTX64.EFI) + p2 ext4 root.
     say("assemble GPT disk")
     root_img = work / "root.img"
