@@ -39,8 +39,6 @@ class Appliance:
                  machine: str | None = None,
                  boot_mode: str = "direct",
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
-                 macos_assets: dict | None = None,
-                 macos_bootstrap: pathlib.Path | str | None = None,
                  hotplug_usb: bool = False,
                  nic: str | None = None):
         self.work = pathlib.Path(work)
@@ -55,16 +53,11 @@ class Appliance:
         # mode. `target` may be None in this mode.
         self.hotplug_usb = hotplug_usb
         # boot_mode:
-        #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - Linux, FreeBSD, NetBSD.
-        #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos.
-        #               In this mode `kernel` is unused; the appliance disk must be bootable.
-        #   "macos"     q35 + OpenCore(boot.img) + OVMF(rom/vars) + AppleSMC + a patched Recovery USB.
-        #               The Recovery runs our bootstrap, mounts the target APFS volume, and starts the
-        #               darwin agent; `appliance_disk` is unused and `macos_assets` names the pieces.
+        #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - FreeBSD, NetBSD.
+        #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos,
+        #               DragonFly, Solaris, Alpine(Linux). In this mode `kernel` is unused; the
+        #               appliance disk must be bootable.
         self.boot_mode = boot_mode
-        # macOS assets: recovery.dmg / boot.img / macos.rom / macos.vars (full OVMF) / agent binary.
-        self.macos_assets = dict(macos_assets or {})
-        self.macos_bootstrap = pathlib.Path(macos_bootstrap) if macos_bootstrap else None
         self.kernel = pathlib.Path(kernel) if kernel else None
         self.appliance_disk = pathlib.Path(appliance_disk)
         self.target = pathlib.Path(target) if target else None
@@ -85,8 +78,6 @@ class Appliance:
         self.proc: subprocess.Popen | None = None
         self.host_port: int | None = None
         self._qmp = None
-        self._httpd = None
-        self._qemu_log = None
         self._reverse = None
         self._probe = None
         self._agent_kind = None
@@ -137,8 +128,6 @@ class Appliance:
 
         if self.boot_mode == "firmware":
             return self._argv_firmware()
-        if self.boot_mode == "macos":
-            return self._argv_macos()
         return self._argv_direct()
 
     def _argv_direct(self) -> list[str]:
@@ -237,144 +226,25 @@ class Appliance:
             ]
         return argv + extra
 
-    def _argv_macos(self) -> list[str]:
-        """q35 + OpenCore(boot.img) + OVMF(rom/vars) + AppleSMC, boot a patched Recovery as the APFS
-        appliance.
-
-        The pieces (see easyfsmod.macos.ASSETS): `boot.img` is OpenCore on a virtio disk (bootindex=0),
-        `macos.rom`/`macos.vars` are OpenCore's OVMF pflash pair, `recovery.dmg` is the patched
-        Recovery as a read-only USB disk, and the TARGET is the APFS disk we edit (bootindex=1). The
-        guest's recovery reaches the host at 10.0.2.2, where `start()` runs a small HTTP server that
-        serves the bootstrap + the darwin agent. The agent LISTENS on `agent_port`; user-net hostfwd
-        forwards it to a host-local port, exactly like every other appliance.
-        """
-        a = self.macos_assets
-        for key in ("boot.img", "macos.rom", "macos.vars", "recovery.dmg"):
-            if not a.get(key):
-                raise SystemExit("easyfsmod: boot_mode=macos needs macos_assets[%r]" % key)
-            if not pathlib.Path(a[key]).exists():
-                raise SystemExit("easyfsmod: missing macOS asset %s" % a[key])
-        if not self.macos_bootstrap or not self.macos_bootstrap.exists():
-            raise SystemExit("easyfsmod: boot_mode=macos needs a bootstrap script")
-        from .macos import OSK, CPU_MODEL, HTTP_PORT
-        # = THE ACCELERATOR IS NOT `kvm`. ============================================
-        #
-        # MEASURED: macOS Recovery under TCG takes HOURS (it reached only ~40% of the boot bar in
-        # twelve minutes and never finished inside a 30-minute budget), while the same image under
-        # KVM boots to the desktop in tens of seconds. `kvm` SILENTLY falls back to TCG when KVM is
-        # unavailable, so the guest looks "just slow" instead of broken. easyvm-macos hard-codes
-        # `-machine q35,accel=kvm`, and so do we: a macOS guest that cannot get KVM is an ERROR here,
-        # not a slow boot. `_check_accel()` already fails loudly for "kvm" without /dev/kvm.
-        accel = self.accel or os.environ.get("EASYFSMOD_ACCEL") or "kvm"
-        if "tcg" in accel:
-            # an explicit opt-in is allowed (a developer without KVM) but it is never the default and
-            # it is never silent.
-            accel = accel
-        elif accel != "kvm":
-            accel = "kvm"
-        return [
-            "qemu-system-x86_64",
-            "-machine", "q35,accel=%s,vmport=off" % accel,
-            "-m", str(self.mem_mib),
-            "-cpu", CPU_MODEL,
-            "-smp", "4,sockets=1,dies=1,cores=4,threads=1",
-            "-serial", "file:%s" % self.console, "-display", "none",
-            "-qmp", "unix:%s,server=on,wait=off" % self.qmp_path,
-            "-drive", "if=pflash,format=raw,readonly=on,file=%s" % a["macos.rom"],
-            "-drive", "if=pflash,format=raw,file=%s" % a["macos.vars"],
-            # OpenCore: a small virtio disk the firmware boots first.
-            "-drive", "file=%s,format=raw,if=none,id=oc" % a["boot.img"],
-            "-device", "virtio-blk-pci,drive=oc,bootindex=0",
-            # xhci must be defined BEFORE the usb-* devices that sit on bus xhci.0.
-            "-device", "qemu-xhci,id=xhci",
-            "-device", "usb-kbd,bus=xhci.0",
-            "-device", "usb-tablet,bus=xhci.0",
-            # the patched Recovery as a read-only USB disk.
-            "-drive", "file=%s,media=disk,if=none,id=rec,readonly=on" % a["recovery.dmg"],
-            "-device", "usb-storage,bus=xhci.0,drive=rec",
-            # the TARGET APFS disk we edit.
-            "-drive", "file=%s,if=none,format=%s,id=target" % (self.target, self.target_format),
-            "-device", "virtio-blk-pci,drive=target,bootindex=1",
-            "-global", "ICH9-LPC.disable_s3=1",
-            "-global", "ICH9-LPC.disable_s4=1",
-            "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
-            "-rtc", "base=utc",
-            "-smbios", "type=2",
-            "-device", "virtio-vga",
-            "-audiodev", "none,id=snd0",
-            "-device", "usb-audio,bus=xhci.0,audiodev=snd0",
-            "-device", "isa-applesmc,osk=%s" % OSK,
-            "-netdev", "user,id=agentnet,hostfwd=tcp:127.0.0.1:%d-:%d"
-                       % (self.host_port, self.agent_port),
-            "-device", "virtio-net-pci,netdev=agentnet,romfile=",
-        ] + self.extra
-
-    def _serve_http(self) -> None:
-        """Serve the bootstrap + the darwin agent to Recovery over user-net (guest -> 10.0.2.2).
-
-        Bound to 127.0.0.1 only; qemu's user-net maps 10.0.2.2 to the host loopback, so only the guest
-        reaches it. Content is what the bootstrap fetches by name.
-        """
-        import http.server
-        import socketserver
-        import threading
-        from .macos import HTTP_PORT, SCRIPT_NAME
-
-        docroot = self.work / "macos-http"
-        docroot.mkdir(parents=True, exist_ok=True)
-        (docroot / SCRIPT_NAME).write_bytes(self.macos_bootstrap.read_bytes())
-        agent = self.macos_assets.get("easyvm-agent-macos-amd64")
-        if agent and pathlib.Path(agent).exists():
-            (docroot / "easyvm-agent-macos-amd64").write_bytes(pathlib.Path(agent).read_bytes())
-
-        class Handler(http.server.SimpleHTTPRequestHandler):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, directory=str(docroot), **kwargs)
-            def log_message(self, *args):
-                # record every guest fetch: a hit on easyfsmod-macos.sh proves the patched Recovery ran
-                # our bootstrap; a hit on the agent proves the bootstrap got that far.
-                try:
-                    with open(self.server.work / "macos-http.log", "a") as f:
-                        f.write((self.requestline or "") + "\n")
-                except Exception:  # noqa: BLE001
-                    pass
-
-        try:
-            httpd = socketserver.TCPServer(("127.0.0.1", HTTP_PORT), Handler)
-        except OSError as e:
-            raise SystemExit("easyfsmod: cannot bind 127.0.0.1:%d for macOS bootstrap: %s"
-                             % (HTTP_PORT, e))
-        httpd.allow_reuse_address = True
-        httpd.work = self.work          # type: ignore[attr-defined]
-        self._httpd = httpd
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
     def start(self, *, agent_timeout: float | None = None, wait_agent: bool = True) -> "Appliance":
         if agent_timeout is None:
             agent_timeout = float(os.environ.get("EASYFSMOD_AGENT_TIMEOUT", "360"))
         from .agent import Agent, HttpAgent, ReverseAgentServer
-        if self.boot_mode == "macos":
-            self._serve_http()
-            self._probe = lambda: HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz()
-        else:
-            # Start BOTH transports so one build drives either agent version:
-            #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
-            #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
-            self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
+        # Start BOTH transports so one build drives either agent version:
+        #   - ReverseAgentServer on :agent_port  (new v0.0.8+ agent dials out to 10.0.2.2)
+        #   - hostfwd to guest :agent_port        (old <=v0.0.7 agent listens over HTTP)
+        self._reverse = ReverseAgentServer(self.agent_port, self.agent_token).start()
 
-            def _probe():
-                if self._reverse is not None and self._reverse.healthz():
-                    self._agent_kind = "v2"
-                    return True
-                if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
-                    self._agent_kind = "http"
-                    return True
-                return False
-            self._probe = _probe
+        def _probe():
+            if self._reverse is not None and self._reverse.healthz():
+                self._agent_kind = "v2"
+                return True
+            if HttpAgent("127.0.0.1", self.host_port, self.agent_token).healthz():
+                self._agent_kind = "http"
+                return True
+            return False
+        self._probe = _probe
         cmd = self.argv()
-        if self.boot_mode == "macos":
-            # record the exact argv (accel visible) so a "slow" boot can be told apart from a TCG one.
-            (self.work / "qemu-macos.cmdline").write_text(" ".join(cmd) + "\n")
         # A STALE console makes a wait pass instantly on a machine that has not booted.
         try:
             os.unlink(self.console)
@@ -384,53 +254,22 @@ class Appliance:
             os.unlink(self.qmp_path)
         except FileNotFoundError:
             pass
-        if self.boot_mode == "macos":
-            # qemu's own error output (bad -device ordering, missing KVM, etc.) otherwise vanishes into
-            # DEVNULL; keep it so a boot that dies in one second is diagnosable.
-            self._qemu_log = open(self.work / "qemu-macos.stderr", "wb")
-            self.proc = subprocess.Popen(cmd, stdout=self._qemu_log, stderr=subprocess.STDOUT)
-        else:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         if not wait_agent:
             # installer/console-driven boot: no agent yet. Wait for the qmp socket only.
             self._wait_qmp(timeout=30)
             return self
         deadline = time.time() + agent_timeout
-        _shot = 0
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                detail = ""
-                if self._qemu_log is not None:
-                    try:
-                        self._qemu_log.flush()
-                        detail = "\n-- qemu stderr --\n" + (self.work / "qemu-macos.stderr").read_text(errors="replace")[-2000:]
-                    except Exception:  # noqa: BLE001
-                        pass
-                raise SystemExit("easyfsmod: qemu exited early (%d).%s\n%s"
-                                 % (self.proc.returncode, detail, self._console_tail()))
+                raise SystemExit("easyfsmod: qemu exited early (%d).\n%s"
+                                 % (self.proc.returncode, self._console_tail()))
             if self._probe():
-                return self            # macOS: the XNU console is on VGA, not the serial line, so a silent serial log says nothing
-            # about progress. A screendump every 60s lets a failed run be diagnosed (and the last frame
-            # is kept). Cheap and only in this mode.
-            if self.boot_mode == "macos":
-                _shot += 1
-                if _shot % 60 == 0:
-                    try:
-                        self.qmp("screendump", filename=str(self.work / "macos-screen.ppm"))
-                    except Exception:  # noqa: BLE001
-                        pass
+                return self
             time.sleep(2)
         self.stop()
-        detail = ""
-        if self._qemu_log is not None:
-            try:
-                self._qemu_log.flush()
-                detail = "\n-- qemu stderr --\n" + (self.work / "qemu-macos.stderr").read_text(errors="replace")[-2000:]
-            except Exception:  # noqa: BLE001
-                pass
-        raise SystemExit("easyfsmod: agent never answered on :%s (%.0fs).%s\n%s"
-                         % (self.agent_port if self.boot_mode != "macos" else self.host_port,
-                            agent_timeout, detail, self._console_tail()))
+        raise SystemExit("easyfsmod: agent never answered on :%s (%.0fs).\n%s"
+                         % (self.agent_port, agent_timeout, self._console_tail()))
 
     # ------------------------------------------------------------------ QMP (console control)
 
@@ -547,8 +386,6 @@ class Appliance:
 
     def agent(self):
         from .agent import HttpAgent
-        if self.boot_mode == "macos":
-            return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
         if getattr(self, "_agent_kind", None) == "http":
             return HttpAgent("127.0.0.1", self.host_port, self.agent_token)
         if getattr(self, "_reverse", None) is None:
@@ -571,26 +408,13 @@ class Appliance:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=10)
-        # stop the macOS bootstrap HTTP server, if any
-        if self._httpd is not None:
-            try:
-                self._httpd.shutdown()
-            except Exception:  # noqa: BLE001
-                pass
-            self._httpd = None
-        # stop the reverse agent listener (linux/bsd)
+        # stop the reverse agent listener
         if getattr(self, "_reverse", None) is not None:
             try:
                 self._reverse.close()
             except Exception:  # noqa: BLE001
                 pass
             self._reverse = None
-        if self._qemu_log is not None:
-            try:
-                self._qemu_log.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._qemu_log = None
         # 确认端口释放：给 OS 一点时间回收监听 socket，避免下一个实例 bind 同一端口失败。
         self.proc = None
         import time as _t

@@ -55,21 +55,9 @@ class Editor:
         self._hotplug_dev_id: str | None = None
         self._hotplug_node: str | None = None
         self._hotplug_device: str | None = None   # the guest device name (e.g. /dev/sda)
-        # `-alpine` aliases pick the alpine appliance but the FILESYSTEM is still ext4/xfs/btrfs; the
-        # alias is about WHICH root disk boots, not which fs to make. Keep the original for image_for,
-        # normalize `fs` so every mkfs/mount path sees the base fs name.
-        self.appliance_flavor = None
-        fs_alias = fs
-        if fs.endswith("-alpine"):
-            self.appliance_flavor = "alpine"
-            fs = fs[: -len("-alpine")]
         self.fs = fs
         self.mount_point = mount_point
-        if fs == "apfs":
-            # macOS: the Recovery bootstrap already mounted the target APFS volume; editor.mount() is
-            # then a no-op and file ops address MOUNT_POINT (the Recovery path), not /mnt.
-            from .macos import MOUNT_POINT as _MP
-            self.mount_point = _MP        # 目标盘可能是「带分区表的整盘」（GPT: /dev/vdb1 EFI + /dev/vdb2 根）。此时直接 mount 整盘会
+        # 目标盘可能是「带分区表的整盘」（GPT: /dev/vdb1 EFI + /dev/vdb2 根）。此时直接 mount 整盘会
         # `bad superblock`——必须挂到某个分区上。
         #   partition=None     挂整盘（现状；裸文件系统盘 / 新建盘）
         #   partition=N        挂 /dev/vdbN（FreeBSD GPT 是 /dev/vtbd1pN）
@@ -77,27 +65,15 @@ class Editor:
         self._partition = partition
         self._resolved_device: str | None = None
         from .images import image_for
-        self._appliance_name = image_for(fs_alias)["appliance"]   # debian / freebsd / alpine
-        # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（debian 对应 ext4/xfs/btrfs，
+        self._appliance_name = image_for(fs)["appliance"]   # alpine / freebsd / netbsd / openbsd / dragonfly / omnios / solaris
+        # 不给 kernel / appliance_disk 时，按 fs 自动选镜像并从 ghcr 拉取（alpine 对应 ext4/xfs/btrfs，
         # freebsd 对应 ufs/ufs2/zfs）。显式传路径则直接用（本地测试/自定义镜像）。
-        self._macos_assets = None
-        self._macos_target_disk = None
         self._omnis_roots = None
-        if self._appliance_name == "macos":
-            from .images import macos_asset_paths
-            from .macos import bootstrap_script, HTTP_PORT
-            self._macos_assets = macos_asset_paths(self.work)
-            kernel = kernel or ""
-            appliance_disk = appliance_disk or ""
-            append = append or ""
-            # the bootstrap baked into the patched Recovery fetches from 10.0.2.2:<HTTP_PORT>
-            self._macos_bootstrap_text = bootstrap_script("http://10.0.2.2:%d" % HTTP_PORT)
-        elif kernel is None or appliance_disk is None or append is None:
-            # openbsd/illumos/omnios pass no kernel (firmware-booted); appliance_paths returns
-            # (disk, None) for them, so auto-resolving is correct and gives the caller the disk.
-            # macos is fully handled by the `if` branch above, so it never reaches here.
+        if kernel is None or appliance_disk is None or append is None:
+            # openbsd/illumos/omnios/dragonfly/solaris/alpine pass no kernel (firmware-booted);
+            # appliance_paths returns (disk, None) for them, so auto-resolving gives the caller the disk.
             from .images import image_for, appliance_paths
-            spec = image_for(fs_alias)
+            spec = image_for(fs)
             if appliance_disk is None:
                 raw, kpath = appliance_paths(spec["appliance"], self.work)
                 appliance_disk = raw
@@ -109,21 +85,15 @@ class Editor:
         self._accel = accel
         self._cpu = cpu
         self._mem = mem_mib
-        if self._appliance_name == "macos" and mem_mib == 2048:
-            # Recovery wants more than a BSD appliance; easyvm-macos boots Sonoma Recovery with 12 GiB
-            # (`-m 12288`), and that is measured working on a 16 GiB runner. 2048 is the shared default,
-            # so lift it only for macOS unless the caller chose otherwise.
-            self._mem = 12288
-        # 目标盘在 guest 里的设备名：Linux vda/vdb（根占 vda，目标 vdb）；FreeBSD vtbd0/vtbd1；
-        # NetBSD ld0/ld1（根占 ld0，目标第二个 virtio-blk = ld1）。用错名字 mkfs/mount 会找不到设备。
+        # 目标盘在 guest 里的设备名：Linux/Alpine 用 /dev/vdb（根占 vda，目标第二块 virtio-blk）；
+        # FreeBSD vtbd0/vtbd1；NetBSD ld0/ld1；DragonFly da0/da1（virtio-blk，目标第二块 = da1）。
         self._device = device or {
             "freebsd": "/dev/vtbd1", "netbsd": "/dev/ld1",
             # illumos/OmniOS: virtio-blk 盘名在 guest 里探测（见 _resolve_omnis_device）；先给占位。
             "omnios": "/dev/rdsk/c1t1d0",
-            # OpenBSD: appliance 根 sd0，目标第二块 virtio-blk = sd1（OpenBSD 叫 sd*）。
+            # OpenBSD/DragonFly: appliance 根 sd0/da0，目标第二块 virtio-blk = sd1/da1。
             "openbsd": "/dev/sd1",
-            # macOS: 目标盘由 Recovery 的 bootstrap 挂到 MOUNT_POINT（/Volumes/easyfsmod），不需要设备名。
-            "macos": "",
+            "dragonfly": "/dev/da1",
         }.get(self._appliance_name, "/dev/vdb")
         self.target: pathlib.Path | None = None
         self.target_fmt = "qcow2"
@@ -339,28 +309,19 @@ class Editor:
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
         if self.hotplug:
             # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Firmware-boot OSes
-            # (openbsd/illumos) keep their own bootloader (boot_mode="firmware"); direct-boot ones
-            # (debian/alpine) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs) — the
-            # machine is q35 for all, since the xHCI controller is a PCI device.
+            # (openbsd/illumos/dragonfly/solaris/alpine) keep their own bootloader (boot_mode="firmware");
+            # direct-boot ones (none now) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs)
+            # — the machine is q35 for all, since the xHCI controller is a PCI device.
             machine = "q35,accel=kvm,vmport=off"
-            if self._appliance_name in ("openbsd", "illumos", "omnios", "solaris"):
+            if self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "alpine"):
                 boot_mode = "firmware"
-        elif self._appliance_name in ("openbsd", "illumos", "omnios", "solaris"):
+        elif self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "alpine"):
             # 这些没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
             boot_mode = "firmware"
-            machine = "q35,accel=kvm,vmport=off"
-        elif self._appliance_name == "macos":
-            # APFS: 最小 macOS Recovery 启动盘（q35 + OpenCore + OVMF + AppleSMC）。
-            boot_mode = "macos"
             machine = "q35,accel=kvm,vmport=off"
         elif self._appliance_name in ("freebsd", "netbsd"):
             # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）。
             machine = "microvm,accel=kvm,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
-        # macOS 的 bootstrap 脚本：写到 work 里，launch 的 HTTP server 会 serve 它。
-        macos_bootstrap = None
-        if boot_mode == "macos":
-            macos_bootstrap = self.work / "macos-bootstrap.sh"
-            macos_bootstrap.write_text(self._macos_bootstrap_text)
         self.app = Appliance(self.work,
                              kernel=self._kernel if boot_mode == "direct" else None,
                              appliance_disk=self._appliance_disk,
@@ -368,26 +329,11 @@ class Editor:
                              append=self._append, mem_mib=self._mem,
                              accel=self._accel, cpu=self._cpu, machine=machine,
                              boot_mode=boot_mode, ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
-                             macos_assets=self._macos_assets, macos_bootstrap=macos_bootstrap,
                              hotplug_usb=self.hotplug,
                              # Solaris 11.4's vtionet does not attach to qemu virtio-net-pci; use e1000.
                              nic=("e1000" if self._appliance_name == "solaris" else None))
-        if self._appliance_name == "macos":
-            # MEASURED (easyvm-macos): Recovery takes up to ~25 minutes from power-on to its network
-            # being up ("BOOT_BUDGET = 25*60"). Under user-net the agent only answers after the bootstrap
-            # runs, which is after XNU reaches rc.cdrom.sh — so a 6-minute wait is far too short.
-            self.app.start(agent_timeout=float(os.environ.get("EASYFSMOD_MACOS_BOOT_SECONDS", "1800")))
-        else:
-            self.app.start()
+        self.app.start()
         self.agent = self.app.agent()
-        if self._appliance_name == "macos":
-            # the bootstrap wrote the target disk it picked; read it for mkfs addressing.
-            try:
-                code, out = self.agent.exec("cat /tmp/efs.targetdisk 2>/dev/null || cat /var/log/efs.targetdisk 2>/dev/null", timeout=30)
-                if code == 0 and out.strip():
-                    self._macos_target_disk = out.strip().splitlines()[-1].strip()
-            except Exception:  # noqa: BLE001
-                pass
         return self
 
     # ------------------------------------------------------------------ guest shell
@@ -416,21 +362,11 @@ class Editor:
         """
         self._ensure_mkfs_tool()
         from .appliance import mkfs_command
-        # macOS: APFS 用 Apple 的 `diskutil eraseVolume APFS`（只有在需要新建卷时才用；编辑已有卷不需要
-        # mkfs）。Recovery 的 diskutil 在 bootstrap 的同步上下文里可用，但 agent 会话里不可靠，故这里
-        # 明确走 diskutil（简单 shell 命令，DiskArbitration 在 agent 已起时可重试）。
-        if self._appliance_name == "macos":
-            if not self._macos_target_disk:
-                raise SystemExit("easyfsmod: macOS mkfs 需要目标盘在 guest 里的 disk（未探测到）")
-            line = ("diskutil eraseVolume APFS %s /dev/%s"
-                    % (label or "easyfsmod", self._macos_target_disk))
-            self._must(line, "mkfs(apfs)", timeout=60 * 30)
-            return self
         # omnios 探测目标盘 cXtYd0；openbsd 的 mkfs 要用「整盘」/dev/sd1（mkfs_command 内部转 rsd+加a），
         # 不能用 _resolve_device()（它给的是挂载用的 /dev/sd1a）；netbsd 同理：mkfs_command 内部
         # 把 /dev/ldN 转成 /dev/rldN 再拼 'a'，若传进去的已是 /dev/ld1a 会变成 /dev/rld1aa（实测
         # `newfs /dev/rld1aad: No such file`）。所以 netbsd 也用整盘 self._device。
-        if self._appliance_name in ("openbsd", "netbsd"):
+        if self._appliance_name in ("openbsd", "netbsd", "dragonfly"):
             dev = self._device
         else:
             dev = self._resolve_device()
@@ -439,35 +375,30 @@ class Editor:
         return self
 
     def _ensure_mkfs_tool(self) -> None:
-        """确保 guest 里有该 fs 的 mkfs 工具（debian：apt 装 e2fsprogs/xfsprogs/btrfs-progs）。
+        """确保 guest 里有该 fs 的 mkfs 工具。
 
-        MEASURED: 新 debian appliance（纯文件构建，未预装 e2fsprogs）里 `mkfs.ext4: not found`——
-        LXC debian rootfs 的 base 不自带 e2fsprogs。所以 ext4 也要确保。幂等：命令存在就不装；
-        装到 appliance 盘（rw），下次复用。bsd 的 newfs/zpool 在 base（不用装）。
+        Linux appliance 现在是 Alpine（firmware 自引导），mkfs 工具在构建期已烘焙进盘
+        （appliance_alpine.py：e2fsprogs 等），所以只需「检查存在否则报错」——盘已最小化，无包管理器可言。
+        BSD（freebsd/netbsd/openbsd/dragonfly）的 newfs/zpool 在 base 里，不用装。
         """
-        # fs -> 需要的 debian 包（None 表示 BSD base 自带，不用 apt）
+        # fs -> Alpine 需要的包（None 表示 BSD base 自带）。Alpine 盘构建期已装好，故这里只检查。
         need = {"ext4": "e2fsprogs", "btrfs": "btrfs-progs", "xfs": "xfsprogs",
-                "ufs": None, "ufs2": None, "zfs": None}.get(self.fs)
+                "ufs": None, "ufs2": None, "zfs": None,
+                "ffs": None, "ffs2": None, "hammer2": None,
+                "illumos-zfs": None, "illumos-ufs": None, "openbsd-ffs": None,
+                "dragonfly-hammer2": None, "dragonfly-ufs": None,
+                "solaris-zfs": None, "solaris-ufs": None}.get(self.fs)
         if not need:
             return
-        # alpine: the fs tools are BAKED INTO the appliance at build time (appliance_alpine.py), so
-        # there is nothing to install and no package manager to clean — the disk is already minimal.
+        # alpine (唯一 Linux appliance): the fs tools are BAKED INTO the appliance at build time
+        # (appliance_alpine.py), so there is nothing to install — just verify the tool is present.
         if self._appliance_name == "alpine":
             self._must("command -v mkfs.%s >/dev/null 2>&1" % self.fs,
                        "check mkfs.%s present in alpine appliance" % self.fs, timeout=60)
             return
-        # 装完工具后就地清理：apt 数据库/缓存 + 新装包里带的文档/翻译/man——让 appliance 盘保持干净。
-        # 这是「运行期装完工具后清理」，不是构建期：工具装进本盘（rw）后，包管理器数据库对后续运行无用。
-        from .slim import PKG_CLEAN
-        clean = "; ".join("rm -rf /%s" % p for p in PKG_CLEAN)
-        self._must("command -v mkfs.%s >/dev/null 2>&1 || "
-                   "(export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null 2>&1; "
-                   "apt-get install -y --no-install-recommends %s)"
-                   % (self.fs, need),
-                   "确保 mkfs.%s 工具" % self.fs, timeout=15 * 60)
-        # 装好后（无论刚装还是已在）都清一次：幂等，且把 apt 期间长出的 lists/cache 清掉。
-        self.run("%s; rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/locale/* "
-                 "/usr/share/info/* 2>/dev/null; true" % clean, timeout=5 * 60)
+        # 理论上不会到这里（已无 debian appliance）；保留 fallback 以防将来加回包管理型 appliance。
+        self._must("command -v mkfs.%s >/dev/null 2>&1" % self.fs,
+                   "确保 mkfs.%s 工具" % self.fs, timeout=5 * 60)
 
     def mount(self, *, subvol: str | None = None) -> "Editor":
         """挂载目标到 mount_point。
@@ -486,25 +417,6 @@ class Editor:
         找不到系统文件。所以 btrfs 必须先挂顶层 → 找根子卷 → 用 `-o subvol=<name>` 重挂。
         ext4/xfs 直接挂。传 `subvol=` 可显式指定，跳过探测。
         """
-        if self._appliance_name == "macos":
-            # Recovery 的 bootstrap 已尝试同步 mount 目标 APFS 卷。若目标盘还没有卷（新盘/空盘），
-            # bootstrap 只记录状态并照常起 agent —— 这里（agent 会话里 DiskArbitration 已起）建卷再挂。
-            code, st = self.run("cat /tmp/efs.mountstate 2>/dev/null")
-            state = st.strip()
-            if state == "mounted":
-                self._mounted = True
-                return self
-            # novolume / unmounted / 空：在目标盘上建 APFS 卷并挂到 MOUNT_POINT。
-            disk = self._macos_target_disk
-            if not disk:
-                raise SystemExit("easyfsmod: macOS 目标盘未探测到（bootstrap 未写 /tmp/efs.targetdisk）")
-            self._must("diskutil eraseDisk APFS easyfsmod GPT %s" % disk, "create APFS volume", timeout=600)
-            # eraseDisk 会自己挂到 /Volumes/easyfsmod；确认挂点。
-            self.run("mkdir -p %s" % self.mount_point)
-            self.run("diskutil mount -mountPoint %s %s 2>/dev/null || true" % (self.mount_point, disk))
-            self._must("[ -d %s ]" % self.mount_point, "check apfs mount")
-            self._mounted = True
-            return self
         self._must("mkdir -p %s" % self.mount_point, "mkdir mount point")
         dev = self._resolve_device()
         if self.fs == "btrfs":
@@ -714,9 +626,7 @@ class Editor:
             raise
 
     def umount(self) -> "Editor":
-        if self._mounted and self._appliance_name != "macos":
-            # macOS: Recovery 的 bootstrap 负责 mount 目标卷；关机即卸载，editor 不 umount，
-            # 以免与 Recovery 的挂载状态打架（且 bootstrap 是同步的，卷在 agent 生命周期内一直挂着）。
+        if self._mounted:
             self._must("sync; umount %s" % self.mount_point, "umount")
         self._mounted = False
         return self

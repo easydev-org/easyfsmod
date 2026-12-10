@@ -33,6 +33,12 @@ FAMILY = {
     "illumos-ufs": "bsd",
     # OpenBSD's own FFS (newfs on a disklabel 'a' partition).
     "openbsd-ffs": "bsd",
+    # DragonFly BSD: HAMMER2 (native root) and UFS (its /boot lives on UFS). Native newfs_hammer2/newfs.
+    "dragonfly-hammer2": "bsd",
+    "dragonfly-ufs": "bsd",
+    # Solaris: its own zpool/zfs and newfs (ZFS rpool root / UFS).
+    "solaris-zfs": "bsd",
+    "solaris-ufs": "bsd",
 }
 
 
@@ -91,4 +97,17 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         rsdc = device.replace("/dev/sd", "/dev/rsd") + "c"   # /dev/sd1 -> /dev/rsd1c
         rsda = device.replace("/dev/sd", "/dev/rsd") + "a"   # /dev/sd1 -> /dev/rsd1a
         return ("disklabel -w -A %s auto; newfs%s %s%s" % (rsdc, lab, rsda, x))
+    if fs == "dragonfly-hammer2":
+        # DragonFly HAMMER2: newfs_hammer2 on the whole disk (raw node /dev/daN, no 'r' prefix like
+        # NetBSD — DragonFly uses /dev/daN and /dev/sdN directly). Label via -L.
+        return "newfs_hammer2%s %s%s" % (lab, device, x)
+    if fs == "dragonfly-ufs":
+        # DragonFly UFS (newfs -U; the whole disk). Typical for its /boot.
+        return "newfs -U%s %s%s" % (lab, device, x)
+    if fs == "solaris-zfs":
+        # Solaris zpool over the raw device (/dev/rdsk/cXtYdZ).
+        return "zpool create -f%s tank %s%s" % (lab, device, x)
+    if fs == "solaris-ufs":
+        # Solaris newfs over the raw device.
+        return "newfs%s %s%s" % (lab, device, x)
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)
