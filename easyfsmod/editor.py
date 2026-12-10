@@ -270,6 +270,13 @@ class Editor:
         elif app == "freebsd":
             # rescue-only FreeBSD has no grep/xargs; plain `ls` lists the USB SCSI disks as /dev/daN.
             cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
+        elif app == "dragonfly":
+            # DragonFly: USB disk shows as /dev/daN; plain `ls` (rescue env may lack grep).
+            cmd = "ls -1 /dev/da[0-9]* 2>/dev/null"
+        elif app == "solaris":
+            # Solaris: USB disk appears as /dev/rdsk/cXtYdZs0; list the base cXtYdZ names.
+            cmd = ("ls /dev/rdsk 2>/dev/null | sed 's/s[0-9]*$//' | sort -u "
+                   "| grep -E '^c[0-9]+t[0-9]+d[0-9]+$' | head -40")
         else:  # linux / debian
             cmd = "ls /sys/block 2>/dev/null | grep -E '^(sd|vd)'"
         code, out = self.run(cmd)
@@ -308,20 +315,17 @@ class Editor:
         ovmf_code = os.environ.get("EASYFSMOD_OVMF_CODE")
         ovmf_vars = os.environ.get("EASYFSMOD_OVMF_VARS")
         if self.hotplug:
-            # q35 + xHCI, no target at boot; disks come via hotplug_disk(). Firmware-boot OSes
-            # (openbsd/illumos/dragonfly/solaris/debian) keep their own bootloader (boot_mode="firmware");
-            # direct-boot ones (none now) use -kernel; FreeBSD/NetBSD need a q35 kernel (see their confs)
-            # — the machine is q35 for all, since the xHCI controller is a PCI device.
+            # q35 + xHCI, no target at boot; disks come via hotplug_disk(). ALL 7 appliance disks are
+            # GPT + ESP + firmware-self-boot (debian/freebsd/netbsd/openbsd/dragonfly/omnios/solaris
+            # each carry their own loader.efi / bootx64.efi). So hotplug always uses boot_mode=firmware
+            # on q35 (the xHCI controller is a PCI device; microvm has no PCIe bus).
             machine = "q35,accel=kvm,vmport=off"
-            if self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "debian"):
-                boot_mode = "firmware"
-        elif self._appliance_name in ("openbsd", "illumos", "omnios", "dragonfly", "solaris", "debian"):
-            # 这些没有 PVH/`-kernel` 入口：必须 q35 + UEFI 固件，从 appliance 盘自己的 bootloader 启动。
+            boot_mode = "firmware"
+        elif self._appliance_name in ("debian", "freebsd", "netbsd", "openbsd",
+                                      "illumos", "omnios", "dragonfly", "solaris"):
+            # every appliance is a firmware-self-booting GPT disk now (no -kernel / no PVH).
             boot_mode = "firmware"
             machine = "q35,accel=kvm,vmport=off"
-        elif self._appliance_name in ("freebsd", "netbsd"):
-            # FreeBSD/NetBSD PVH 内核用 acpi=off（VIRTIO over MMIO 才认得出 vtbd0/ld0）。
-            machine = "microvm,accel=kvm,acpi=off,pic=on,rtc=on,pcie=off,graphics=off"
         self.app = Appliance(self.work,
                              kernel=self._kernel if boot_mode == "direct" else None,
                              appliance_disk=self._appliance_disk,
@@ -525,6 +529,32 @@ class Editor:
         print("easyfsmod: omnios 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
         return dev
 
+    def _resolve_solaris_device(self) -> str:
+        """Solaris: find the TARGET virtio-blk disk (not the rpool boot disk) -> /dev/rdsk/cXtYdZs0.
+
+        Solaris names virtio-blk cXtYdZs0 just like illumos. List the base cXtYdZ from /dev/rdsk,
+        exclude whatever backs rpool / `/`, and pick the remaining disk. Explicit device= skips this.
+        """
+        st, out = self.run(
+            "ls /dev/rdsk 2>/dev/null | sed 's/s[0-9]*$//' | sort -u; "
+            "echo '@@@'; zpool status -P rpool 2>/dev/null; echo '@@@'; df / 2>/dev/null")
+        parts = out.split("@@@")
+        listout = parts[0]
+        rootinfo = " ".join(parts[1:])
+        import re
+        disks = list(dict.fromkeys(re.findall(r"c\d+t\d+d\d+", listout)))
+        roots = set(re.findall(r"c\d+t\d+d\d+", rootinfo))
+        cand = [d for d in disks if d not in roots]
+        if len(cand) != 1:
+            raise SystemExit(
+                "easyfsmod: Solaris 目标盘探测失败（disks=%r root=%r）。用 Editor(device=...) 显式指定。"
+                % (disks, sorted(roots)))
+        target = cand[0]
+        # Solaris newfs/mount operate on the slice s0 (whole disk); zpool on the whole disk too.
+        dev = "/dev/rdsk/%s" % target
+        print("easyfsmod: solaris 目标盘 = %s (root=%s)" % (dev, sorted(roots)), flush=True)
+        return dev
+
     def _resolve_device(self) -> str:
         """按 self._partition 决定实际挂载的设备，缓存到 self._resolved_device。"""
         if self._resolved_device:
@@ -535,6 +565,11 @@ class Editor:
             # 取目标盘（/dev/rdsk/<name>）。显式 device 传入则跳过探测。
             if self._appliance_name == "omnios":
                 self._resolved_device = self._resolve_omnis_device()
+                return self._resolved_device
+            # Solaris: same cXtYdZ virtio-blk naming as illumos; reuse the SAME discovery (format +
+            # zpool status rpool to exclude the boot disk). Only used for solaris-zfs/solaris-ufs.
+            if self._appliance_name == "solaris":
+                self._resolved_device = self._resolve_solaris_device()
                 return self._resolved_device
             # NetBSD FFS lives on disklabel partition 'a' (we disklabel + newfs the raw 'a' in
             # appliance.mkfs_command), so the mountable device is /dev/ld1a, not the whole disk.

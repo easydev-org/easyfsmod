@@ -40,7 +40,8 @@ class Appliance:
                  boot_mode: str = "direct",
                  ovmf_code: str | None = None, ovmf_vars: str | None = None,
                  hotplug_usb: bool = False,
-                 nic: str | None = None):
+                 nic: str | None = None,
+                 usb_ctrl: str = "qemu-xhci"):
         self.work = pathlib.Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         # nic: override the agent-facing NIC device model. Defaults to virtio-net-pci (q35) else
@@ -48,10 +49,17 @@ class Appliance:
         # qemu's virtio-net-pci (silently no network -> the reverse agent never dials out), so its
         # appliance passes nic="e1000" and the guest gets a plain e1000gN that ipadm/NWAM DHCPs.
         self.nic = nic
-        # hotplug_usb: q35 + one xHCI controller, and the TARGET disk is NOT attached at boot — it is
+        # hotplug_usb: q35 + one USB controller, and the TARGET disk is NOT attached at boot — it is
         # hot-added later as `usb-storage` via QMP (see hotplug_disk). This is the "one VM, many disks"
         # mode. `target` may be None in this mode.
         self.hotplug_usb = hotplug_usb
+        # usb_ctrl: the USB controller device model for hotplug. Default qemu-xhci (bus xhci.0).
+        # DragonFly must use "usb-ehci" (bus ehci.0): QEMU's emulated xHCI does NOT implement the
+        # USBSTS Port-Change-Detect bit, so DragonFly's xhci driver never sees a hotplugged device;
+        # on EHCI/USB2 umass attaches fine (measured: da8 128MB after runtime device_add).
+        self.usb_ctrl = usb_ctrl
+        # the QMP bus name for hot-plugged usb-storage: qemu-xhci -> "xhci.0", usb-ehci -> "ehci.0".
+        self._usb_bus = "ehci.0" if "ehci" in usb_ctrl else "xhci.0"
         # boot_mode:
         #   "direct"    microvm + `-kernel` (PVH/直启, no firmware) - FreeBSD, NetBSD.
         #   "firmware"  q35 + OVMF pflash + boot the APPLIANCE DISK's own bootloader - OpenBSD, illumos,
@@ -137,9 +145,12 @@ class Appliance:
         net = self.nic or ("virtio-net-pci" if q35 else "virtio-net-device")
         extra = list(self.extra)
         if q35 and self.hotplug_usb:
-            # ONE xHCI controller at boot; then disks are hot-added/removed as usb-storage on bus
-            # xhci.0 (no PCIe root-port reservation needed — USB is the cross-OS hotplug path).
-            extra += ["-device", "qemu-xhci,id=xhci"]
+            # ONE USB controller at boot; disks are hot-added/removed as usb-storage on its bus.
+            # Default qemu-xhci (xhci.0). DragonFly passes usb_ctrl="usb-ehci" (ehci.0): QEMU's
+            # emulated xHCI does not implement the USBSTS Port-Change-Detect bit, so DragonFly's
+            # xhci driver never notices a hotplugged device -> it MUST use EHCI (USB2), where umass
+            # attaches fine (measured: da8 128MB).
+            extra += ["-device", "%s,id=%s" % (self.usb_ctrl, self._usb_bus.split(".")[0])]
         argv = [
             "qemu-system-x86_64",
             "-machine", self._machine(),
@@ -215,8 +226,8 @@ class Appliance:
         ]
         extra = list(self.extra)
         if self.hotplug_usb:
-            # one xHCI controller; the target is hot-added as usb-storage later (OpenBSD/illumos umass).
-            extra += ["-device", "qemu-xhci,id=xhci"]
+            # one USB controller; the target is hot-added as usb-storage later (umass/ehci for DragonFly).
+            extra += ["-device", "%s,id=%s" % (self.usb_ctrl, self._usb_bus.split(".")[0])]
         else:
             # the TARGET disk: attached storage to edit (index 1).
             argv += [
@@ -344,9 +355,9 @@ class Appliance:
         # 1) add a block backend node
         self.qmp("blockdev-add", **{"driver": fmt, "node-name": node,
                                     "file": {"driver": "file", "filename": path}})
-        # 2) add the usb-storage device on the xhci bus
+        # 2) add the usb-storage device on the configured USB bus (xhci.0 or ehci.0)
         dev_id = "usb-" + node
-        self.qmp("device_add", **{"driver": "usb-storage", "bus": "xhci.0",
+        self.qmp("device_add", **{"driver": "usb-storage", "bus": self._usb_bus,
                                   "drive": node, "id": dev_id})
         return dev_id
     def unplug_disk(self, dev_id: str, *, node: str = "hp0", timeout: float = 30) -> None:
