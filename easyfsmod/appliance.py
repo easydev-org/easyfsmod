@@ -105,9 +105,21 @@ def mkfs_command(fs: str, device: str = "/dev/vdb", *,
         # DragonFly UFS (newfs -U; the whole disk). Typical for its /boot.
         return "newfs -U%s %s%s" % (lab, device, x)
     if fs == "solaris-zfs":
-        # Solaris zpool over the raw device (/dev/rdsk/cXtYdZ).
-        return "zpool create -f%s tank %s%s" % (lab, device, x)
+        # Solaris zpool. A USB-removable target has NO SMI label / slice table, so zpool must be
+        # given the BARE disk name (e.g. `c2t2d0`), NOT `/dev/rdsk/cXtYdZs2` (that errors "must be a
+        # block device"). Strip any /dev/rdsk/ or /dev/dsk/ prefix. MEASURED: `zpool create tank c1t0d0`
+        # on an ehci USB disk succeeds and persists across export/import.
+        dev = device
+        for pre in ("/dev/rdsk/", "/dev/dsk/"):
+            if dev.startswith(pre):
+                dev = dev[len(pre):]
+        return "zpool create -f%s tank %s%s" % (lab, dev, x)
     if fs == "solaris-ufs":
-        # Solaris newfs over the raw device.
-        return "newfs%s %s%s" % (lab, device, x)
+        # Solaris newfs over the whole disk (bare name, no SMI slice for a USB removable target).
+        # Strip /dev/rdsk|/dev/dsk prefix like solaris-zfs.
+        dev = device
+        for pre in ("/dev/rdsk/", "/dev/dsk/"):
+            if dev.startswith(pre):
+                dev = dev[len(pre):]
+        return "newfs%s %s%s" % (lab, dev, x)
     raise SystemExit("easyfsmod: no mkfs for %r" % fs)
